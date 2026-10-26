@@ -2434,6 +2434,9 @@ fn env_progress_message(phase: &EnvProgressPhase) -> String {
                 "Preparing project environment...".to_string()
             }
         }
+        EnvProgressPhase::AwaitingEnvironmentHost => {
+            "Waiting for the environment host...".to_string()
+        }
         EnvProgressPhase::Ready { .. } => "Environment ready".to_string(),
         EnvProgressPhase::Error { message } => format!("Environment error: {}", message),
     }
@@ -2469,6 +2472,9 @@ fn env_progress_dedupe_key(env_type: &str, phase: &EnvProgressPhase) -> String {
             project_path,
         } => {
             format!("{}:project_preparing:{}:{}", env_type, source, project_path)
+        }
+        EnvProgressPhase::AwaitingEnvironmentHost => {
+            format!("{}:awaiting_environment_host", env_type)
         }
         EnvProgressPhase::Ready { .. } => format!("{}:ready", env_type),
         EnvProgressPhase::Error { message } => format!("{}:error:{}", env_type, message),

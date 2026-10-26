@@ -168,6 +168,7 @@ fn env_progress_phase_name(phase: &EnvProgressPhase) -> &'static str {
         EnvProgressPhase::CreatingVenv => "creating_venv",
         EnvProgressPhase::InstallingPackages { .. } => "installing_packages",
         EnvProgressPhase::ProjectPreparing { .. } => "project_preparing",
+        EnvProgressPhase::AwaitingEnvironmentHost => "awaiting_environment_host",
         EnvProgressPhase::Ready { .. } => "ready",
         EnvProgressPhase::Error { .. } => "error",
     }
@@ -729,7 +730,7 @@ pub fn check_conda_inline_cache(
 /// the name by splitting on `-` and taking the longest prefix whose next
 /// segment starts with a digit (the version).  This handles names with
 /// hyphens like `scikit-learn-1.4.0-py312_0.json`.
-fn conda_meta_package_names(env_path: &std::path::Path) -> HashSet<String> {
+pub(crate) fn conda_meta_package_names(env_path: &std::path::Path) -> HashSet<String> {
     let meta_dir = env_path.join("conda-meta");
     let mut names = HashSet::new();
 

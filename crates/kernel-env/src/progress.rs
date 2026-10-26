@@ -91,6 +91,9 @@ pub enum EnvProgressPhase {
         /// Project file path being prepared.
         project_path: String,
     },
+    /// Waiting, during the daemon's startup grace period, for an environment
+    /// host to register before building a conda environment.
+    AwaitingEnvironmentHost,
     /// Environment is ready.
     Ready {
         env_path: String,
@@ -176,6 +179,9 @@ impl ProgressHandler for LogHandler {
                 project_path,
             } => {
                 log::info!("[{env_type}] Preparing project environment: {source} {project_path}");
+            }
+            EnvProgressPhase::AwaitingEnvironmentHost => {
+                log::info!("[{env_type}] Waiting for an environment host to register");
             }
             EnvProgressPhase::Ready {
                 env_path,

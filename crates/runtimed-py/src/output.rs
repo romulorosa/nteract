@@ -1547,6 +1547,7 @@ mod tests {
                 deno_changed: true,
                 prewarmed_packages: vec!["ipykernel".to_string()],
                 progress: Some(json!({"env_type": "uv", "phase": "offline_hit"})),
+                error: None,
             },
             last_saved: Some("2026-04-27T12:00:00Z".to_string()),
             executions,

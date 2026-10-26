@@ -295,6 +295,14 @@ pub enum KernelErrorReason {
     /// channel unreachable, dependency solve error). `error_details`
     /// carries the rattler/conda error message.
     CondaEnvBuildFailed,
+    /// The registered environment host reported that it could not build
+    /// or change the conda environment. `env.error` carries the host's
+    /// structured message.
+    CondaEnvHostFailed,
+    /// The environment host that must build this conda environment is
+    /// gone, timed out, broke the protocol, or reported success without a
+    /// usable environment. The daemon does not fall back to its own solver.
+    CondaEnvHostUnavailable,
 }
 
 impl KernelErrorReason {
@@ -306,6 +314,8 @@ impl KernelErrorReason {
             Self::IpykernelSitePackagesMismatch => "ipykernel_site_packages_mismatch",
             Self::CondaEnvYmlMissing => "conda_env_yml_missing",
             Self::CondaEnvBuildFailed => "conda_env_build_failed",
+            Self::CondaEnvHostFailed => "conda_env_host_failed",
+            Self::CondaEnvHostUnavailable => "conda_env_host_unavailable",
         }
     }
 
@@ -317,6 +327,8 @@ impl KernelErrorReason {
             "ipykernel_site_packages_mismatch" => Some(Self::IpykernelSitePackagesMismatch),
             "conda_env_yml_missing" => Some(Self::CondaEnvYmlMissing),
             "conda_env_build_failed" => Some(Self::CondaEnvBuildFailed),
+            "conda_env_host_failed" => Some(Self::CondaEnvHostFailed),
+            "conda_env_host_unavailable" => Some(Self::CondaEnvHostUnavailable),
             _ => None,
         }
     }

@@ -301,6 +301,11 @@ pub struct EnvState {
     /// Latest environment-preparation progress event, if any.
     #[serde(default)]
     pub progress: Option<serde_json::Value>,
+    /// Structured failure reported by an environment host for the latest
+    /// environment build or package change. Daemon-owned; absent in older
+    /// documents.
+    #[serde(default)]
+    pub error: Option<EnvError>,
 }
 
 impl Default for EnvState {
@@ -313,8 +318,35 @@ impl Default for EnvState {
             deno_changed: false,
             prewarmed_packages: Vec::new(),
             progress: None,
+            error: None,
         }
     }
+}
+
+/// One itemized line of an [`EnvError`], for example a blocked package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvErrorItem {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Structured environment failure written to `env.error`.
+///
+/// Generic by design: nteract renders `message` and `items` without knowing
+/// anything about the host, its backend, or its policies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvError {
+    /// Machine-readable kind, for example `policy_blocked` or
+    /// `host_unavailable`.
+    pub kind: String,
+    /// Human-readable message.
+    pub message: String,
+    #[serde(default)]
+    pub items: Vec<EnvErrorItem>,
+    /// `host_id` of the environment host that reported the failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
 }
 
 /// Trust state snapshot for the runtime state doc.
@@ -2755,6 +2787,27 @@ impl RuntimeStateDoc {
         Ok(())
     }
 
+    /// Set or clear the structured environment failure (`env.error`).
+    pub fn set_env_error(&mut self, error: Option<&EnvError>) -> Result<(), RuntimeStateError> {
+        let env = self.scaffold_map("env")?;
+        let value = match error {
+            Some(error) => serde_json::to_value(error)
+                .map_err(|e| RuntimeStateError::InvalidEnvError(e.to_string()))?,
+            None => serde_json::Value::Null,
+        };
+        let current = automunge::read_json_value(&self.doc, &env, "error");
+        let unchanged = match (&current, &value) {
+            (None, serde_json::Value::Null) => true,
+            (Some(current), value) => current == value,
+            _ => false,
+        };
+        if unchanged {
+            return Ok(());
+        }
+        automunge::update_json_at_key(&mut self.doc, &env, "error", &value)?;
+        Ok(())
+    }
+
     /// Read project-directory trust. Absent in frozen v2 genesis documents
     /// and older snapshots, which project to the default state.
     pub fn project_trust(&self) -> ProjectTrustRuntimeState {
@@ -3665,6 +3718,9 @@ impl RuntimeStateDoc {
                     Some(serde_json::Value::Null) | None => None,
                     other => other,
                 },
+                error: automunge::read_json_value(&self.doc, e, "error")
+                    .filter(|value| !value.is_null())
+                    .and_then(|value| serde_json::from_value(value).ok()),
             })
             .unwrap_or_default();
 
@@ -4765,6 +4821,30 @@ mod tests {
                 "project_path": "/tmp/project/pyproject.toml",
             }))
         );
+    }
+
+    #[test]
+    fn test_set_env_error_round_trips_and_clears() {
+        let mut doc = RuntimeStateDoc::new();
+        assert_eq!(doc.read_state().env.error, None);
+        let error = EnvError {
+            kind: "policy_blocked".into(),
+            message: "A package was blocked.".into(),
+            items: vec![EnvErrorItem {
+                label: "pillow 8.4.0".into(),
+                detail: Some("blocked by policy".into()),
+            }],
+            host_id: Some("example-host".into()),
+        };
+        doc.set_env_error(Some(&error)).unwrap();
+        assert_eq!(doc.read_state().env.error, Some(error.clone()));
+
+        let heads = doc.get_heads();
+        doc.set_env_error(Some(&error)).unwrap();
+        assert_eq!(doc.get_heads(), heads, "identical write is a no-op");
+
+        doc.set_env_error(None).unwrap();
+        assert_eq!(doc.read_state().env.error, None);
     }
 
     #[test]

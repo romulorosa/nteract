@@ -210,6 +210,8 @@ export {
   type CommDocEntry,
   DEFAULT_PROJECT_TRUST_STATE,
   DEFAULT_RUNTIME_STATE,
+  type EnvError,
+  type EnvErrorItem,
   type EnvState,
   type EnvProgressEnvType,
   type EnvProgressEvent,

@@ -28,6 +28,8 @@ KernelErrorReasonKey = Literal[
     "ipykernel_site_packages_mismatch",
     "conda_env_yml_missing",
     "conda_env_build_failed",
+    "conda_env_host_failed",
+    "conda_env_host_unavailable",
 ]
 
 
@@ -57,6 +59,12 @@ class KERNEL_ERROR_REASON:
     #: channel unreachable, dependency solve error). ``kernel.error_details``
     #: carries the rattler/conda error message.
     CONDA_ENV_BUILD_FAILED: Final[KernelErrorReasonKey] = "conda_env_build_failed"
+    #: The registered environment host could not build or change the conda
+    #: environment. ``env.error`` carries the host's structured message.
+    CONDA_ENV_HOST_FAILED: Final[KernelErrorReasonKey] = "conda_env_host_failed"
+    #: The environment host that must build this conda environment is
+    #: unavailable (gone, timed out, or returned an unusable environment).
+    CONDA_ENV_HOST_UNAVAILABLE: Final[KernelErrorReasonKey] = "conda_env_host_unavailable"
 
 
 # ── Kernel status strings (legacy `kernel.status` vocabulary) ───────

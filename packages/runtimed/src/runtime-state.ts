@@ -29,7 +29,9 @@ export type KernelErrorReasonKey =
   | "dependency_cache_missing_ipykernel"
   | "ipykernel_site_packages_mismatch"
   | "conda_env_yml_missing"
-  | "conda_env_build_failed";
+  | "conda_env_build_failed"
+  | "conda_env_host_failed"
+  | "conda_env_host_unavailable";
 
 /**
  * Typed error-reason strings. Mirrors `KernelErrorReason::as_str()` on
@@ -55,6 +57,16 @@ export const KERNEL_ERROR_REASON = {
    * carries the rattler/conda error message.
    */
   CONDA_ENV_BUILD_FAILED: "conda_env_build_failed",
+  /**
+   * The registered environment host could not build or change the conda
+   * environment. `env.error` carries the host's structured message.
+   */
+  CONDA_ENV_HOST_FAILED: "conda_env_host_failed",
+  /**
+   * The environment host that must build this conda environment is gone,
+   * timed out, broke the protocol, or returned an unusable environment.
+   */
+  CONDA_ENV_HOST_UNAVAILABLE: "conda_env_host_unavailable",
 } as const satisfies Record<string, KernelErrorReasonKey>;
 
 /**
@@ -130,6 +142,28 @@ export interface EnvState {
   deno_changed: boolean;
   prewarmed_packages: string[];
   progress: EnvProgressEvent | null;
+  /**
+   * Structured failure reported by an environment host for the latest
+   * environment build or package change. Absent on older runtimes.
+   */
+  error?: EnvError | null;
+}
+
+/** One itemized line of an {@link EnvError}, for example a blocked package. */
+export interface EnvErrorItem {
+  label: string;
+  detail?: string | null;
+}
+
+/**
+ * Mirror of `runtime_doc::EnvError`. Generic: render `message` and `items`
+ * without interpreting `kind` beyond display.
+ */
+export interface EnvError {
+  kind: string;
+  message: string;
+  items: EnvErrorItem[];
+  host_id?: string | null;
 }
 
 export type EnvProgressEnvType = "conda" | "uv" | "pixi" | (string & {});
@@ -163,6 +197,7 @@ export type EnvProgressPhase =
   | { phase: "creating_venv" }
   | { phase: "installing_packages"; packages: string[] }
   | { phase: "project_preparing"; source: string; project_path: string }
+  | { phase: "awaiting_environment_host" }
   | { phase: "ready"; env_path: string; python_path: string }
   | { phase: "error"; message: string };
 
@@ -526,6 +561,7 @@ export const DEFAULT_RUNTIME_STATE: RuntimeState = {
     deno_changed: false,
     prewarmed_packages: [],
     progress: null,
+    error: null,
   },
   trust: {
     status: "no_dependencies",

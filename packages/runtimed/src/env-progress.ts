@@ -90,6 +90,8 @@ export function getEnvProgressStatusText(event: EnvProgressEvent): string {
       return event.source === "uv:pyproject"
         ? "Preparing UV project environment..."
         : "Preparing project environment...";
+    case "awaiting_environment_host":
+      return "Waiting for the environment host...";
     case "ready":
       return "Environment ready";
     case "error":
