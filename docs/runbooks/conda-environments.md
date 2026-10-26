@@ -66,3 +66,28 @@ store before downloading packages that require authentication.
 See [Anaconda CLI's main-x setup](https://github.com/anaconda/anaconda-cli#configuring-conda-and-pixi-for-anaconda-channels)
 for authentication setup. Credentials must grant access to the requested
 channel; configuring the URL alone does not grant access.
+
+## Environments built by an embedding application
+
+An application that embeds nteract can register as the daemon's environment
+host (see [the ADR](../adr/conda-environment-host.md)). While it is
+registered, the daemon sends every conda create or install to that
+application instead of solving with rattler; uv, pixi, and existing
+environments picked with the local Python environment picker are unaffected.
+
+- The daemon's `GetDaemonInfo` response includes `environment_host` with
+  `active_host_id` and `active_builder` when a host is registered.
+- The daemon log prefix is `[env-host]`: registration, every request with its
+  op, prefix, specs, and channels, and the result.
+- Host-built envs live in the usual cache directories under different hashes
+  than rattler-built ones, and are collected the same way.
+- New conda notebooks record `channels: []`, which means the host's default
+  channels. A notebook that declares channels passes them to the host as
+  written.
+- A failure appears as `env.error` in the runtime state (shown in the
+  notebook banner and in runt-mcp results) with reason
+  `conda_env_host_failed` or `conda_env_host_unavailable`. The daemon never
+  retries host work with rattler.
+- A daemon started with `--environment-host-grace-secs N` waits up to N
+  seconds after start for the host before building conda envs itself; the
+  progress banner shows "Waiting for the environment host...".
