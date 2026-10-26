@@ -7,9 +7,9 @@ use crate::async_outcome::{recv_oneshot_with_timeout, TimedOneShot};
 use crate::task_supervisor::spawn_best_effort;
 
 use super::{
-    flush_launched_deps_to_metadata, rename_env_dir_to_unified_hash, save_notebook_to_disk,
-    send_runtime_agent_request, should_preserve_env_on_eviction, CapturedEnvRuntime, NotebookRoom,
-    NotebookRooms, RoomInitialLoad, RoomInitialLoadState,
+    flush_launched_deps_to_metadata, rename_env_dir_to_unified_hash_for_builder,
+    save_notebook_to_disk, send_runtime_agent_request, should_preserve_env_on_eviction_for_builder,
+    CapturedEnvRuntime, NotebookRoom, NotebookRooms, RoomInitialLoad, RoomInitialLoadState,
 };
 
 /// Last-peer teardown must never wait forever on the owner-lived source task.
@@ -554,12 +554,19 @@ pub(super) async fn handle_peer_disconnect(
                             let doc = room_for_teardown.doc.read().await;
                             doc.get_metadata_snapshot()
                         };
-                        let new_path = rename_env_dir_to_unified_hash(
+                        let conda_builder_tag = room_for_teardown
+                            .runtime_agent_launched_config
+                            .read()
+                            .await
+                            .as_ref()
+                            .and_then(|config| config.conda_environment_host.clone());
+                        let new_path = rename_env_dir_to_unified_hash_for_builder(
                             &current_path,
                             metadata_after.as_ref(),
                             runtime,
                             &kernel_env::uv::default_cache_dir_uv(),
                             &kernel_env::conda::default_cache_dir_conda(),
+                            conda_builder_tag.as_deref(),
                         )
                         .await;
                         if new_path != current_path {
@@ -610,12 +617,17 @@ pub(super) async fn handle_peer_disconnect(
             // venv_path is nested (e.g. .pixi/envs/default) but we
             // operate on the top-level runtimed-pixi-* directory.
             {
-                let borrowed = room_for_teardown
-                    .runtime_agent_launched_config
-                    .read()
-                    .await
-                    .as_ref()
-                    .is_some_and(|config| config.local_environment.is_some());
+                let (borrowed, conda_builder_tag) = {
+                    let config = room_for_teardown.runtime_agent_launched_config.read().await;
+                    (
+                        config
+                            .as_ref()
+                            .is_some_and(|config| config.local_environment.is_some()),
+                        config
+                            .as_ref()
+                            .and_then(|config| config.conda_environment_host.clone()),
+                    )
+                };
                 let env_path = room_for_teardown
                     .runtime_agent_env_path
                     .read()
@@ -627,12 +639,13 @@ pub(super) async fn handle_peer_disconnect(
                         let doc = room_for_teardown.doc.read().await;
                         doc.get_metadata_snapshot()
                     };
-                    let preserve = should_preserve_env_on_eviction(
+                    let preserve = should_preserve_env_on_eviction_for_builder(
                         has_saved_path,
                         path,
                         metadata.as_ref(),
                         &kernel_env::uv::default_cache_dir_uv(),
                         &kernel_env::conda::default_cache_dir_conda(),
+                        conda_builder_tag.as_deref(),
                     );
                     if preserve {
                         info!(

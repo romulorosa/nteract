@@ -145,6 +145,13 @@ pub struct LaunchedEnvConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_environment: Option<LocalEnvironmentIdentity>,
 
+    /// Builder tag (`<host_id>/<builder_id>`) of the environment host that
+    /// built this conda environment. Set only for host-built environments;
+    /// package changes to them must go through an environment host, never
+    /// through rattler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conda_environment_host: Option<String>,
+
     /// Unique identifier for this kernel launch session.
     /// Used to detect if kernel was swapped during async operations (e.g., hot-sync).
     #[serde(skip_serializing_if = "Option::is_none")]

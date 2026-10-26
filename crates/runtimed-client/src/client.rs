@@ -78,6 +78,8 @@ pub struct PongInfo {
 pub struct DaemonInfo {
     pub host_telemetry: bool,
     pub host_telemetry_enabled: bool,
+    /// Environment host capability and active registration, when supported.
+    pub environment_host: Option<crate::environment_host::EnvironmentHostInfo>,
     /// Numeric protocol version.
     pub protocol_version: u32,
     /// Semantic daemon API version. Zero identifies a daemon that predates
@@ -226,6 +228,7 @@ impl PoolClient {
             Response::DaemonInfo {
                 host_telemetry,
                 host_telemetry_enabled,
+                environment_host,
                 protocol_version,
                 daemon_api_version,
                 daemon_version,
@@ -238,6 +241,7 @@ impl PoolClient {
             } => Ok(DaemonInfo {
                 host_telemetry,
                 host_telemetry_enabled,
+                environment_host,
                 protocol_version,
                 daemon_api_version,
                 daemon_version,

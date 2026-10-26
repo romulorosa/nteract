@@ -704,8 +704,11 @@ fn summarize_environment_yml(
     }
 
     if let Some(decision) = crate::notebook_sync_server::missing_conda_env_yml_decision(detected) {
-        summary.environment_to_build =
-            Some(format!("{}: {}", decision.label, decision.create_command));
+        summary.environment_to_build = Some(environment_to_build_text(
+            &decision.label,
+            &decision.create_command,
+            crate::environment_host::active_host_display_name().as_deref(),
+        ));
     } else if let Some(prefix) = crate::project_file::resolve_conda_env_prefix(&detected.path) {
         // A shipped prefix runs its activation hooks on every launch.
         let activate_d = prefix.join("etc").join("conda").join("activate.d");
@@ -717,6 +720,16 @@ fn summarize_environment_yml(
                 );
             }
         }
+    }
+}
+
+/// What the trust prompt says will be built. While an environment host is
+/// registered it builds the env, so the prompt names the host instead of a
+/// `conda env create` command the daemon will not run.
+fn environment_to_build_text(label: &str, create_command: &str, host: Option<&str>) -> String {
+    match host {
+        Some(host) => format!("{label}: built by {host}"),
+        None => format!("{label}: {create_command}"),
     }
 }
 
@@ -967,6 +980,22 @@ fork = { git = "https://github.com/example/fork" }
         assert_eq!(
             evaluate(&store, &detected, None).verdict,
             ProjectTrustVerdict::NeedsApproval
+        );
+    }
+
+    #[test]
+    fn environment_to_build_names_the_host_when_registered() {
+        assert_eq!(
+            environment_to_build_text("Build env 'data'", "conda env create -f x.yml", None),
+            "Build env 'data': conda env create -f x.yml"
+        );
+        assert_eq!(
+            environment_to_build_text(
+                "Build env 'data'",
+                "conda env create -f x.yml",
+                Some("Example Host")
+            ),
+            "Build env 'data': built by Example Host"
         );
     }
 

@@ -595,7 +595,12 @@ pub(crate) async fn handle_notebook_request(
             clone_notebook::handle(&daemon, source_notebook_id).await
         }
 
-        NotebookRequest::SyncEnvironment { guard } => sync_environment::handle(room, guard).await,
+        NotebookRequest::SyncEnvironment { guard } => {
+            let host = daemon
+                .current_environment_host()
+                .map(|host| host.for_notebook(room.id));
+            sync_environment::handle_with_host(room, host, guard).await
+        }
 
         NotebookRequest::ApproveTrust {
             observed_heads,

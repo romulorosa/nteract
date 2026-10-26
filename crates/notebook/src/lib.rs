@@ -1987,6 +1987,7 @@ mod tests {
                     }
                 } else {
                     Response::DaemonInfo {
+                        environment_host: None,
                         protocol_version: u32::from(PROTOCOL_VERSION),
                         daemon_api_version: if outcome == "incompatible" {
                             DAEMON_API_VERSION + 1

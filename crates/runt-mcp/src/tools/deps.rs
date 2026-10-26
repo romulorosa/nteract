@@ -562,6 +562,17 @@ fn dependency_state_json(
     result
 }
 
+/// Structured environment failure (`env.error`) from the runtime state, as
+/// JSON, when one is present. Best effort: the daemon writes it before
+/// replying, but the local replica may not have synced it yet.
+fn current_env_error(handle: &DocHandle) -> Option<serde_json::Value> {
+    handle
+        .get_runtime_state()
+        .ok()
+        .and_then(|state| state.env.error)
+        .map(|error| serde_json::json!(error))
+}
+
 async fn apply_dependency_changes(
     handle: &DocHandle,
     notebook_id: &str,
@@ -601,6 +612,9 @@ async fn apply_dependency_changes(
                         "error": error,
                         "needs_restart": needs_restart,
                     });
+                    if let Some(env_error) = current_env_error(handle) {
+                        result["apply"]["env_error"] = env_error;
+                    }
                 }
                 Ok(NotebookResponse::Error { error }) => {
                     result["apply"] = serde_json::json!({
@@ -1176,11 +1190,14 @@ pub async fn sync_environment(
             error,
             needs_restart,
         }) => {
-            let result = serde_json::json!({
+            let mut result = serde_json::json!({
                 "success": false,
                 "error": error,
                 "needs_restart": needs_restart,
             });
+            if let Some(env_error) = current_env_error(&handle) {
+                result["env_error"] = env_error;
+            }
             tool_success(&serde_json::to_string_pretty(&result).unwrap_or_default())
         }
         Ok(NotebookResponse::GuardRejected { reason }) => {

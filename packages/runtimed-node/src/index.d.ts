@@ -82,6 +82,98 @@ export function openTelemetryRegistration(
   options: OpenTelemetryRegistrationOptions,
 ): Promise<TelemetryRegistration | null>;
 
+export interface OpenEnvironmentHostRegistrationOptions {
+  /** Explicit daemon endpoint. This API never starts a daemon. */
+  socketPath: string;
+  /** Stable product slug (lowercase letters, digits, `-`), e.g. "kilo-desktop". */
+  hostId: string;
+  /**
+   * Stable slug of the backend that builds the environments. Part of the cache key of
+   * every environment this host builds, so a different backend never reuses them.
+   */
+  builderId: string;
+  /** Builder version, for logs and diagnostics only (never part of a cache key). */
+  builderVersion?: string | null;
+}
+
+/** A create/install the daemon asks the host to perform (JSON from `nextEvent`). */
+export interface EnvironmentHostRequestEvent {
+  type: "request";
+  id: string;
+  op: "create" | "install";
+  /** Informational only; hosts must not change behavior based on it. */
+  purpose: "env_yml" | "inline" | "prewarmed" | "captured" | "sync";
+  /** Absolute environment prefix chosen by the daemon. */
+  prefix: string;
+  /** The full desired MatchSpec set, never a diff. */
+  specs: string[];
+  /** Declared channels, unexpanded. Empty means "the host's default channels". */
+  channels: string[];
+  /** The Python constraint the notebook or file declared, if any. */
+  python?: string;
+  /** The daemon's default Python constraint. Informational; the host may apply it. */
+  default_python?: string;
+  /** The environment must use a free-threaded Python build. */
+  free_threaded?: boolean;
+  /**
+   * The environment.yml behind this request. The host should apply the file with its
+   * own semantics (e.g. `conda env create -f` / `conda env update -f`), then add
+   * `additional_specs`. A host that cannot build from the file may use `specs`.
+   */
+  environment_file?: string;
+  /** With `environment_file`: only the specs the daemon adds on top of the file. */
+  additional_specs?: string[];
+  /** The notebook (room) this request serves; absent for daemon-initiated work. */
+  notebook_id?: string;
+  notebook_path?: string;
+}
+
+export interface EnvironmentHostCancelEvent {
+  type: "cancel";
+  id: string;
+}
+
+export type EnvironmentHostEvent = EnvironmentHostRequestEvent | EnvironmentHostCancelEvent;
+
+/** Error reported with `respondError` (serialize to JSON). */
+export interface EnvironmentHostError {
+  /** `policy_blocked`, `solve_failed`, `not_found`, `network`, `cancelled`, `internal`, … */
+  kind: string;
+  /** Human-readable message shown to the user. */
+  message: string;
+  items?: { label: string; detail?: string }[];
+  /** Host-specific data; the daemon never interprets or displays it. */
+  details?: unknown;
+}
+
+/**
+ * While registered, the daemon sends every conda environment create/install to this host
+ * instead of building with its own solver. After a successful response the prefix must
+ * contain `conda-meta/` and a Python interpreter.
+ */
+export class EnvironmentHostRegistration {
+  private constructor();
+  /** Next daemon event as JSON (`EnvironmentHostEvent`); `null` once closed. One waiter at a time. */
+  nextEvent(): Promise<string | null>;
+  /** Answer a request successfully. `channelsUsed` is logged by the daemon only. */
+  respondOk(id: string, channelsUsed?: string[] | null): void;
+  /** Answer a request with a failure (`EnvironmentHostError` as JSON). */
+  respondError(id: string, errorJson: string): void;
+  /** Report progress shaped like the daemon's `EnvProgressPhase` JSON. */
+  progress(id: string, phaseJson: string): void;
+  /** End the registration. */
+  close(): void;
+}
+
+/**
+ * Register as the daemon's environment host. Resolves null when the daemon does not
+ * support it; rejects when another host holds the registration. Older native binaries
+ * omit this export; feature-detect it.
+ */
+export function openEnvironmentHostRegistration(
+  options: OpenEnvironmentHostRegistrationOptions,
+): Promise<EnvironmentHostRegistration | null>;
+
 export const PackageManager: {
   readonly Uv: "uv";
   readonly Conda: "conda";

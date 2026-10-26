@@ -8330,6 +8330,7 @@ fn test_compute_env_sync_diff_in_sync() {
         python_path: None,
         launch_id: Some("abc".to_string()),
         local_environment: None,
+        conda_environment_host: None,
         feature_flags: notebook_protocol::protocol::FeatureFlags::default(),
         prewarmed_packages: vec![],
     };
@@ -8357,6 +8358,7 @@ fn test_compute_env_sync_diff_added() {
         python_path: None,
         launch_id: None,
         local_environment: None,
+        conda_environment_host: None,
         feature_flags: notebook_protocol::protocol::FeatureFlags::default(),
         prewarmed_packages: vec![],
     };
@@ -8384,6 +8386,7 @@ fn test_compute_env_sync_diff_removed() {
         python_path: None,
         launch_id: None,
         local_environment: None,
+        conda_environment_host: None,
         feature_flags: notebook_protocol::protocol::FeatureFlags::default(),
         prewarmed_packages: vec![],
     };
@@ -8410,6 +8413,7 @@ fn test_compute_env_sync_diff_added_and_removed() {
         python_path: None,
         launch_id: None,
         local_environment: None,
+        conda_environment_host: None,
         feature_flags: notebook_protocol::protocol::FeatureFlags::default(),
         prewarmed_packages: vec![],
     };
@@ -8436,6 +8440,7 @@ fn test_compute_env_sync_diff_conda_channels_changed() {
         python_path: None,
         launch_id: None,
         local_environment: None,
+        conda_environment_host: None,
         feature_flags: notebook_protocol::protocol::FeatureFlags::default(),
         prewarmed_packages: vec![],
     };

@@ -261,6 +261,19 @@ pub(crate) fn get_inline_conda_channels(snapshot: &NotebookMetadataSnapshot) -> 
     vec!["conda-forge".to_string()]
 }
 
+/// Declared inline conda channels without the `conda-forge` fallback. An
+/// empty list means "the environment host's default channels".
+pub(crate) fn get_declared_inline_conda_channels(
+    snapshot: &NotebookMetadataSnapshot,
+) -> Vec<String> {
+    snapshot
+        .runt
+        .conda
+        .as_ref()
+        .map(|conda| conda.channels.clone())
+        .unwrap_or_default()
+}
+
 /// Extract the optional Python version constraint from inline Conda metadata.
 pub(crate) fn get_inline_conda_python(snapshot: &NotebookMetadataSnapshot) -> Option<String> {
     snapshot
@@ -685,15 +698,18 @@ pub(crate) fn compute_env_sync_diff(
 
         // Check channels
         if let Some(ref launched_channels) = launched.conda_channels {
-            let current_channels = current
-                .runt
-                .conda
-                .as_ref()
-                .map(|c| &c.channels[..])
-                .unwrap_or(&[]);
+            // Host-built envs record the declared channels, where `[]`
+            // means "the host's defaults" and differs from `conda-forge`.
+            // Rattler-built envs record the effective channels, where `[]`
+            // falls back to `conda-forge`.
+            let current_channels = if launched.conda_environment_host.is_some() {
+                get_declared_inline_conda_channels(current)
+            } else {
+                get_inline_conda_channels(current)
+            };
 
             // Channels are ordered, so compare as slices
-            if launched_channels.as_slice() != current_channels {
+            if launched_channels.as_slice() != current_channels.as_slice() {
                 channels_changed = true;
             }
         }
@@ -1492,6 +1508,26 @@ pub(crate) async fn capture_env_into_metadata(
     user_defaults: &[String],
     env_id: &str,
 ) -> bool {
+    capture_env_into_metadata_with_conda_channels(
+        room,
+        runtime,
+        user_defaults,
+        env_id,
+        &["conda-forge".to_string()],
+    )
+    .await
+}
+
+/// [`capture_env_into_metadata`] with the channels written when the capture
+/// creates the `runt.conda` section. Host-built envs pass `[]` ("the host's
+/// default channels").
+pub(crate) async fn capture_env_into_metadata_with_conda_channels(
+    room: &NotebookRoom,
+    runtime: CapturedEnvRuntime,
+    user_defaults: &[String],
+    env_id: &str,
+    default_conda_channels: &[String],
+) -> bool {
     let mut doc = room.doc.write().await;
     let apply_heads = room
         .local_environment_selection
@@ -1538,7 +1574,7 @@ pub(crate) async fn capture_env_into_metadata(
                     let conda = snap.runt.conda.get_or_insert_with(|| {
                         notebook_doc::metadata::CondaInlineMetadata {
                             dependencies: Vec::new(),
-                            channels: vec!["conda-forge".to_string()],
+                            channels: default_conda_channels.to_vec(),
                             python: None,
                         }
                     });
@@ -1952,6 +1988,30 @@ pub(crate) fn captured_env_disk_state_in(
     uv_cache_dir: &Path,
     conda_cache_dir: &Path,
 ) -> CapturedEnvDiskState {
+    captured_env_disk_state_in_for_builder(captured, uv_cache_dir, conda_cache_dir, None)
+}
+
+/// [`captured_env_disk_state`] for a conda env built by an environment host
+/// identified by `builder_tag`. `None` is the rattler-built location; UV
+/// envs ignore the tag.
+pub(crate) fn captured_env_disk_state_for_builder(
+    captured: &CapturedEnv,
+    builder_tag: Option<&str>,
+) -> CapturedEnvDiskState {
+    captured_env_disk_state_in_for_builder(
+        captured,
+        &kernel_env::uv::default_cache_dir_uv(),
+        &kernel_env::conda::default_cache_dir_conda(),
+        builder_tag,
+    )
+}
+
+pub(crate) fn captured_env_disk_state_in_for_builder(
+    captured: &CapturedEnv,
+    uv_cache_dir: &Path,
+    conda_cache_dir: &Path,
+    builder_tag: Option<&str>,
+) -> CapturedEnvDiskState {
     let (env_path, python_path) = match captured {
         CapturedEnv::Uv { deps, env_id } => {
             let hash = kernel_env::uv::compute_unified_env_hash(deps, env_id);
@@ -1965,7 +2025,8 @@ pub(crate) fn captured_env_disk_state_in(
             (venv_path, python_path)
         }
         CapturedEnv::Conda { deps, env_id } => {
-            let hash = kernel_env::conda::compute_unified_env_hash(deps, env_id);
+            let hash =
+                kernel_env::conda::compute_unified_env_hash_for_builder(deps, env_id, builder_tag);
             let env_path = conda_cache_dir.join(&hash);
 
             #[cfg(target_os = "windows")]
@@ -2007,6 +2068,7 @@ pub(crate) fn captured_env_disk_state_in(
 ///
 /// Non-captured envs (pool / legacy inline) are always cleaned because
 /// their paths don't survive re-launch regardless.
+#[cfg(test)]
 pub(crate) fn should_preserve_env_on_eviction(
     has_saved_path: bool,
     env_path: &Path,
@@ -2014,12 +2076,37 @@ pub(crate) fn should_preserve_env_on_eviction(
     uv_cache_dir: &Path,
     conda_cache_dir: &Path,
 ) -> bool {
+    should_preserve_env_on_eviction_for_builder(
+        has_saved_path,
+        env_path,
+        metadata,
+        uv_cache_dir,
+        conda_cache_dir,
+        None,
+    )
+}
+
+/// [`should_preserve_env_on_eviction`] for a conda env built by the
+/// environment host identified by `conda_builder_tag` (`None`: rattler).
+pub(crate) fn should_preserve_env_on_eviction_for_builder(
+    has_saved_path: bool,
+    env_path: &Path,
+    metadata: Option<&NotebookMetadataSnapshot>,
+    uv_cache_dir: &Path,
+    conda_cache_dir: &Path,
+    conda_builder_tag: Option<&str>,
+) -> bool {
     if !has_saved_path {
         return false;
     }
     for runtime in [CapturedEnvRuntime::Uv, CapturedEnvRuntime::Conda] {
         if let Some(captured) = captured_env_for_runtime(metadata, runtime) {
-            let disk_state = captured_env_disk_state_in(&captured, uv_cache_dir, conda_cache_dir);
+            let disk_state = captured_env_disk_state_in_for_builder(
+                &captured,
+                uv_cache_dir,
+                conda_cache_dir,
+                conda_builder_tag,
+            );
             if disk_state.is_captured_route() && disk_state.env_path() == env_path {
                 return true;
             }
@@ -2042,6 +2129,7 @@ fn unified_hash_target_path(
     runtime: CapturedEnvRuntime,
     uv_cache_dir: &Path,
     conda_cache_dir: &Path,
+    conda_builder_tag: Option<&str>,
 ) -> Option<PathBuf> {
     let captured = captured_env_for_runtime(metadata, runtime)?;
     let (hash, dir) = match &captured {
@@ -2050,7 +2138,11 @@ fn unified_hash_target_path(
             uv_cache_dir,
         ),
         CapturedEnv::Conda { deps, env_id } => (
-            kernel_env::conda::compute_unified_env_hash(deps, env_id),
+            kernel_env::conda::compute_unified_env_hash_for_builder(
+                deps,
+                env_id,
+                conda_builder_tag,
+            ),
             conda_cache_dir,
         ),
     };
@@ -2071,6 +2163,7 @@ fn unified_hash_target_path(
 /// - The source path no longer exists (already cleaned up).
 /// - The target path already exists (would clobber another env — log
 ///   and keep the source).
+#[cfg(test)]
 pub(crate) async fn rename_env_dir_to_unified_hash(
     current_env_path: &Path,
     metadata: Option<&NotebookMetadataSnapshot>,
@@ -2078,8 +2171,35 @@ pub(crate) async fn rename_env_dir_to_unified_hash(
     uv_cache_dir: &Path,
     conda_cache_dir: &Path,
 ) -> PathBuf {
-    let Some(target) = unified_hash_target_path(metadata, runtime, uv_cache_dir, conda_cache_dir)
-    else {
+    rename_env_dir_to_unified_hash_for_builder(
+        current_env_path,
+        metadata,
+        runtime,
+        uv_cache_dir,
+        conda_cache_dir,
+        None,
+    )
+    .await
+}
+
+/// [`rename_env_dir_to_unified_hash`] for a conda env built by the
+/// environment host identified by `conda_builder_tag` (`None`: rattler), so
+/// a host-built env is never renamed into a rattler-built location.
+pub(crate) async fn rename_env_dir_to_unified_hash_for_builder(
+    current_env_path: &Path,
+    metadata: Option<&NotebookMetadataSnapshot>,
+    runtime: CapturedEnvRuntime,
+    uv_cache_dir: &Path,
+    conda_cache_dir: &Path,
+    conda_builder_tag: Option<&str>,
+) -> PathBuf {
+    let Some(target) = unified_hash_target_path(
+        metadata,
+        runtime,
+        uv_cache_dir,
+        conda_cache_dir,
+        conda_builder_tag,
+    ) else {
         return current_env_path.to_path_buf();
     };
     if target == current_env_path {
@@ -2121,10 +2241,20 @@ pub(crate) async fn rename_env_dir_to_unified_hash(
 /// capture path on reopen, even when `check_inline_deps` would otherwise
 /// route them through the inline-deps flow based on their captured
 /// (non-empty) dep list.
+#[cfg(test)]
 pub(crate) fn captured_env_source_override(
     metadata_snapshot: Option<&NotebookMetadataSnapshot>,
 ) -> Option<notebook_protocol::connection::EnvSource> {
     resolve_captured_env_override(metadata_snapshot).0
+}
+
+/// [`captured_env_source_override`] for conda envs built by the environment
+/// host identified by `conda_builder_tag` (`None`: rattler).
+pub(crate) fn captured_env_source_override_for_builder(
+    metadata_snapshot: Option<&NotebookMetadataSnapshot>,
+    conda_builder_tag: Option<&str>,
+) -> Option<notebook_protocol::connection::EnvSource> {
+    resolve_captured_env_override_for_builder(metadata_snapshot, conda_builder_tag).0
 }
 
 /// A notebook is considered "captured" only when its claimed env is still
@@ -2143,23 +2273,55 @@ fn is_captured(captured: &CapturedEnv) -> bool {
 /// `CapturedEnv` that matched. The capture data feeds into
 /// `build_launched_config` so drift detection knows what the launch
 /// baseline is.
+#[cfg(test)]
 fn resolve_captured_env_override(
     metadata_snapshot: Option<&NotebookMetadataSnapshot>,
 ) -> (
     Option<notebook_protocol::connection::EnvSource>,
     Option<CapturedEnv>,
 ) {
-    resolve_captured_env_override_in(
+    resolve_captured_env_override_for_builder(metadata_snapshot, None)
+}
+
+/// [`resolve_captured_env_override`] that looks for conda envs built by the
+/// environment host identified by `conda_builder_tag` (`None`: rattler).
+pub(crate) fn resolve_captured_env_override_for_builder(
+    metadata_snapshot: Option<&NotebookMetadataSnapshot>,
+    conda_builder_tag: Option<&str>,
+) -> (
+    Option<notebook_protocol::connection::EnvSource>,
+    Option<CapturedEnv>,
+) {
+    resolve_captured_env_override_in_for_builder(
         metadata_snapshot,
         &kernel_env::uv::default_cache_dir_uv(),
         &kernel_env::conda::default_cache_dir_conda(),
+        conda_builder_tag,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_captured_env_override_in(
     metadata_snapshot: Option<&NotebookMetadataSnapshot>,
     uv_cache_dir: &Path,
     conda_cache_dir: &Path,
+) -> (
+    Option<notebook_protocol::connection::EnvSource>,
+    Option<CapturedEnv>,
+) {
+    resolve_captured_env_override_in_for_builder(
+        metadata_snapshot,
+        uv_cache_dir,
+        conda_cache_dir,
+        None,
+    )
+}
+
+pub(crate) fn resolve_captured_env_override_in_for_builder(
+    metadata_snapshot: Option<&NotebookMetadataSnapshot>,
+    uv_cache_dir: &Path,
+    conda_cache_dir: &Path,
+    conda_builder_tag: Option<&str>,
 ) -> (
     Option<notebook_protocol::connection::EnvSource>,
     Option<CapturedEnv>,
@@ -2178,7 +2340,13 @@ pub(crate) fn resolve_captured_env_override_in(
         }
     }
     if let Some(captured) = captured_env_for_runtime(Some(snap), CapturedEnvRuntime::Conda) {
-        if captured_env_disk_state_in(&captured, uv_cache_dir, conda_cache_dir).is_captured_route()
+        if captured_env_disk_state_in_for_builder(
+            &captured,
+            uv_cache_dir,
+            conda_cache_dir,
+            conda_builder_tag,
+        )
+        .is_captured_route()
         {
             return (
                 Some(EnvSource::Prewarmed(PackageManager::Conda)),
@@ -2197,12 +2365,17 @@ pub(crate) fn resolve_captured_env_override_in(
 /// pool is empty but the caller should continue (unused by the prewarmed
 /// paths today). Returns `None` when a fatal error was broadcast and the
 /// caller should unwind.
+///
+/// `conda_builder_tag` is set when an environment host built the env.
+/// `Err(Some(failure))` carries a host failure to publish; `Err(None)` is the
+/// generic pool-acquire failure.
 pub(crate) async fn acquire_prewarmed_env_with_capture(
     env_source: &str,
     daemon: &std::sync::Arc<crate::daemon::Daemon>,
     room: &NotebookRoom,
     metadata_snapshot: Option<&NotebookMetadataSnapshot>,
-) -> Result<Option<crate::PooledEnv>, ()> {
+    conda_builder_tag: &mut Option<String>,
+) -> Result<Option<crate::PooledEnv>, Option<crate::conda_env_builder::EnvPrepareFailure>> {
     let runtime = match env_source {
         "uv:prewarmed" => CapturedEnvRuntime::Uv,
         "conda:prewarmed" => CapturedEnvRuntime::Conda,
@@ -2210,7 +2383,10 @@ pub(crate) async fn acquire_prewarmed_env_with_capture(
             // Non-uv/conda prewarmed sources (e.g. pixi:prewarmed) skip
             // the capture/claim step. Take the env, set the runtime
             // owner before releasing the lease, and return the bare env.
-            return match acquire_pool_env_for_source(env_source, daemon, room).await? {
+            return match acquire_pool_env_for_source(env_source, daemon, room)
+                .await
+                .map_err(|()| None)?
+            {
                 Some((env, guard)) => {
                     {
                         let mut ep = room.runtime_agent_env_path.write().await;
@@ -2229,6 +2405,25 @@ pub(crate) async fn acquire_prewarmed_env_with_capture(
             room.current_launch_cancellation_receiver(),
         ),
     );
+
+    if matches!(runtime, CapturedEnvRuntime::Conda) {
+        let builder = daemon
+            .conda_env_builder(room.id, Some(progress_handler.as_ref()))
+            .await;
+        if let Some(host) = builder.host() {
+            *conda_builder_tag = builder.builder_tag();
+            return acquire_host_prewarmed_conda(
+                daemon,
+                room,
+                metadata_snapshot,
+                host,
+                progress_handler,
+            )
+            .await
+            .map(Some)
+            .map_err(Some);
+        }
+    }
 
     // Reopen/repair path: if the notebook has an env_id and the unified-hash
     // env directory is present on disk, route through prepare_environment_unified.
@@ -2315,7 +2510,9 @@ pub(crate) async fn acquire_prewarmed_env_with_capture(
 
     // First-launch path: take from pool, strip base to derive user_defaults,
     // claim to the unified-hash location, and capture into metadata.
-    let Some((mut env, guard)) = acquire_pool_env_for_source(env_source, daemon, room).await?
+    let Some((mut env, guard)) = acquire_pool_env_for_source(env_source, daemon, room)
+        .await
+        .map_err(|()| None)?
     else {
         // Pool returned `Ok(None)` (e.g. pixi → launch on demand). Pass
         // that through to the caller.
@@ -2432,6 +2629,183 @@ pub(crate) async fn acquire_prewarmed_env_with_capture(
             }
         }
     }
+}
+
+/// `conda:prewarmed` while an environment host is registered.
+///
+/// There is no conda pool in host mode. Each notebook gets its own env,
+/// created by the host at the unified captured path (with a builder-tagged
+/// hash, so host-built and rattler-built envs never share a prefix), and the
+/// daemon captures intent and `env_id` into metadata exactly like the pool
+/// path. Reopen is a cache hit; a partial dir is re-created through the host.
+async fn acquire_host_prewarmed_conda(
+    daemon: &std::sync::Arc<crate::daemon::Daemon>,
+    room: &NotebookRoom,
+    metadata_snapshot: Option<&NotebookMetadataSnapshot>,
+    host: &crate::environment_host::EnvironmentHostHandle,
+    progress_handler: std::sync::Arc<dyn kernel_env::ProgressHandler>,
+) -> Result<crate::PooledEnv, crate::conda_env_builder::EnvPrepareFailure> {
+    use runtimed_client::environment_host::CondaHostPurpose;
+
+    let tag = host.builder_tag();
+    let notebook_path = room.file_binding.path().await;
+    let declared_channels = metadata_snapshot
+        .map(get_declared_inline_conda_channels)
+        .unwrap_or_default();
+    let python = metadata_snapshot.and_then(get_inline_conda_python);
+
+    if let Some(captured @ CapturedEnv::Conda { .. }) =
+        captured_env_for_runtime(metadata_snapshot, CapturedEnvRuntime::Conda)
+    {
+        let deps = captured.dependencies().to_vec();
+        match captured_env_disk_state_for_builder(&captured, Some(&tag)) {
+            CapturedEnvDiskState::Usable {
+                env_path,
+                python_path,
+            } => {
+                info!(
+                    "[env-host] reopen cache hit for env_id={} at {:?}",
+                    captured.env_id(),
+                    env_path
+                );
+                progress_handler.on_progress(
+                    "conda",
+                    kernel_env::EnvProgressPhase::CacheHit {
+                        env_path: env_path.to_string_lossy().to_string(),
+                    },
+                );
+                kernel_env::gc::touch_last_used(&env_path).await;
+                return Ok(crate::PooledEnv {
+                    env_type: crate::EnvType::Conda,
+                    venv_path: env_path,
+                    python_path,
+                    prewarmed_packages: deps,
+                });
+            }
+            CapturedEnvDiskState::Partial { env_path, .. } => {
+                return recreate_host_captured_env(
+                    host,
+                    &env_path,
+                    &deps,
+                    &declared_channels,
+                    python.as_deref(),
+                    notebook_path.as_deref(),
+                    progress_handler,
+                )
+                .await;
+            }
+            CapturedEnvDiskState::Missing { env_path, .. } if !deps.is_empty() => {
+                // An explicit prewarmed launch of a notebook whose own env
+                // was collected: rebuild it where its metadata points.
+                return recreate_host_captured_env(
+                    host,
+                    &env_path,
+                    &deps,
+                    &declared_channels,
+                    python.as_deref(),
+                    notebook_path.as_deref(),
+                    progress_handler,
+                )
+                .await;
+            }
+            CapturedEnvDiskState::Missing { .. } => {}
+        }
+    }
+
+    // First launch: create the notebook's env from the user's default
+    // packages, then capture them into metadata.
+    let env_id = metadata_snapshot
+        .and_then(|s| s.runt.env_id.clone())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let pool_packages = daemon.conda_pool_packages().await;
+    let user_defaults = kernel_env::strip_base(&pool_packages, kernel_env::CONDA_BASE_PACKAGES);
+
+    // The metadata as it will read after capture, so the env lands exactly
+    // where the next reopen looks for it.
+    let mut post_capture = metadata_snapshot.cloned().unwrap_or_default();
+    if post_capture.runt.env_id.is_none() {
+        post_capture.runt.env_id = Some(env_id.clone());
+    }
+    let conda = post_capture.runt.conda.get_or_insert_with(|| {
+        notebook_doc::metadata::CondaInlineMetadata {
+            dependencies: Vec::new(),
+            channels: Vec::new(),
+            python: None,
+        }
+    });
+    if conda.dependencies.is_empty() {
+        conda.dependencies = user_defaults.clone();
+    }
+    let env_deps = conda.dependencies.clone();
+    let Some(captured) = captured_env_for_runtime(Some(&post_capture), CapturedEnvRuntime::Conda)
+    else {
+        return Err(crate::conda_env_builder::EnvPrepareFailure {
+            reason: Some(KernelErrorReason::EnvironmentPrepareFailed),
+            details: "Could not derive the notebook's environment identity".to_string(),
+            env_error: None,
+        });
+    };
+    let prefix = captured_env_disk_state_for_builder(&captured, Some(&tag))
+        .env_path()
+        .to_path_buf();
+    let env = crate::conda_env_builder::create_captured_via_host(
+        host,
+        CondaHostPurpose::Prewarmed,
+        &prefix,
+        &env_deps,
+        &declared_channels,
+        python.as_deref(),
+        notebook_path.as_deref(),
+        progress_handler,
+    )
+    .await?;
+    capture_env_into_metadata_with_conda_channels(
+        room,
+        CapturedEnvRuntime::Conda,
+        &user_defaults,
+        &env_id,
+        &[],
+    )
+    .await;
+    info!(
+        "[env-host] captured host-built conda env for env_id={} at {:?}",
+        env_id, env.env_path
+    );
+    Ok(crate::PooledEnv {
+        env_type: crate::EnvType::Conda,
+        venv_path: env.env_path,
+        python_path: env.python_path,
+        prewarmed_packages: pool_packages,
+    })
+}
+
+async fn recreate_host_captured_env(
+    host: &crate::environment_host::EnvironmentHostHandle,
+    env_path: &Path,
+    deps: &[String],
+    declared_channels: &[String],
+    python: Option<&str>,
+    notebook_path: Option<&Path>,
+    progress_handler: std::sync::Arc<dyn kernel_env::ProgressHandler>,
+) -> Result<crate::PooledEnv, crate::conda_env_builder::EnvPrepareFailure> {
+    info!("[env-host] re-creating captured env at {:?}", env_path);
+    let env = crate::conda_env_builder::create_captured_via_host(
+        host,
+        runtimed_client::environment_host::CondaHostPurpose::Captured,
+        env_path,
+        deps,
+        declared_channels,
+        python,
+        notebook_path,
+        progress_handler,
+    )
+    .await?;
+    Ok(crate::PooledEnv {
+        env_type: crate::EnvType::Conda,
+        venv_path: env.env_path,
+        python_path: env.python_path,
+        prewarmed_packages: deps.to_vec(),
+    })
 }
 
 /// Acquire a pooled environment from the appropriate pool based on env_source.
@@ -2687,6 +3061,41 @@ pub(crate) fn publish_environment_launch_error(
     reason: Option<KernelErrorReason>,
     details: &str,
 ) {
+    publish_environment_launch_error_with_env_error(room, env_source, reason, details, None);
+}
+
+/// [`publish_environment_launch_error`] for a failure that also carries a
+/// structured `env.error` (for example from an environment host).
+pub(crate) fn publish_environment_prepare_failure(
+    room: &NotebookRoom,
+    env_source: &str,
+    failure: &crate::conda_env_builder::EnvPrepareFailure,
+) {
+    error!("[notebook-sync] {}", failure.details);
+    publish_environment_launch_error_with_env_error(
+        room,
+        env_source,
+        failure.reason,
+        &failure.details,
+        failure.env_error.as_ref(),
+    );
+}
+
+/// Clear a stale `env.error` after an environment was prepared or changed
+/// successfully.
+pub(crate) fn clear_env_error(room: &NotebookRoom) {
+    if let Err(e) = room.state.with_doc(|sd| sd.set_env_error(None)) {
+        warn!("[runtime-state] failed to clear env error: {}", e);
+    }
+}
+
+fn publish_environment_launch_error_with_env_error(
+    room: &NotebookRoom,
+    env_source: &str,
+    reason: Option<KernelErrorReason>,
+    details: &str,
+    env_error: Option<&runtime_doc::EnvError>,
+) {
     if room.local_environment_selection.is_preparing() {
         return;
     }
@@ -2695,6 +3104,7 @@ pub(crate) fn publish_environment_launch_error(
             sd.set_lifecycle_with_error_details(&RuntimeLifecycle::Error, reason, Some(details))?;
             sd.set_kernel_info("python", "python", env_source)?;
             sd.clear_env_progress()?;
+            sd.set_env_error(env_error)?;
             // This is the coordinator's terminal launch-error publish on the
             // authoritative room doc. Resolve any cells still queued against the
             // launch that just failed: with no kernel they can never run, so
@@ -2738,6 +3148,21 @@ async fn reset_and_publish_environment_launch_error(
     publish_environment_launch_error(room, env_source, reason, details);
 }
 
+async fn reset_and_publish_environment_prepare_failure(
+    room: &NotebookRoom,
+    env_source: &str,
+    failure: &crate::conda_env_builder::EnvPrepareFailure,
+) {
+    reset_starting_state(room, None).await;
+    if !trust_allows_auto_launch_error_publish(room).await {
+        info!(
+            "[notebook-sync] Suppressing auto-launch environment error because notebook trust now blocks launch"
+        );
+        return;
+    }
+    publish_environment_prepare_failure(room, env_source, failure);
+}
+
 async fn reset_auto_launch_error_with_trust_check(
     room: &NotebookRoom,
     expected_runtime_agent_id: Option<&str>,
@@ -2759,7 +3184,15 @@ async fn reset_auto_launch_error_with_trust_check(
     }
 }
 
-async fn reset_and_publish_prewarmed_acquire_error(room: &NotebookRoom, env_source: &str) {
+async fn reset_and_publish_prewarmed_acquire_error(
+    room: &NotebookRoom,
+    env_source: &str,
+    failure: Option<crate::conda_env_builder::EnvPrepareFailure>,
+) {
+    if let Some(failure) = failure {
+        reset_and_publish_environment_prepare_failure(room, env_source, &failure).await;
+        return;
+    }
     let details = format!(
         "Failed to acquire prewarmed environment for {env_source}. Retry once the environment pool finishes warming."
     );
@@ -3343,14 +3776,21 @@ async fn auto_launch_kernel_attempt(
     // back through the prewarmed capture path so the reopen cache-hit fires.
     // This overrides inline-deps detection because captured deps are
     // structurally indistinguishable from user-authored inline deps.
-    let (captured_override, captured_env_for_config) =
-        resolve_captured_env_override(metadata_snapshot.as_ref());
+    let current_host_tag = daemon
+        .current_environment_host()
+        .map(|host| host.builder_tag());
+    let (captured_override, captured_env_for_config) = resolve_captured_env_override_for_builder(
+        metadata_snapshot.as_ref(),
+        current_host_tag.as_deref(),
+    );
     if let Some(ref src) = captured_override {
         info!(
             "[notebook-sync] Auto-launch: captured env on disk -> {}",
             src.as_str()
         );
     }
+    // Set by every path where an environment host builds the conda env.
+    let mut conda_builder_tag: Option<String> = None;
 
     // Step 2b: Check inline deps (for environment source, and runt.deno override)
     let inline_source: Option<notebook_protocol::connection::EnvSource> = captured_override
@@ -3499,6 +3939,7 @@ async fn auto_launch_kernel_attempt(
                         &daemon,
                         room,
                         metadata_snapshot.as_ref(),
+                        &mut conda_builder_tag,
                     )
                     .await
                     {
@@ -3514,9 +3955,13 @@ async fn auto_launch_kernel_attempt(
                             Some(env)
                         }
                         Ok(None) => None,
-                        Err(()) => {
-                            reset_and_publish_prewarmed_acquire_error(room, env_source.as_str())
-                                .await;
+                        Err(failure) => {
+                            reset_and_publish_prewarmed_acquire_error(
+                                room,
+                                env_source.as_str(),
+                                failure,
+                            )
+                            .await;
                             return None;
                         }
                     }
@@ -3561,6 +4006,7 @@ async fn auto_launch_kernel_attempt(
                             &daemon,
                             room,
                             metadata_snapshot.as_ref(),
+                            &mut conda_builder_tag,
                         )
                         .await
                         {
@@ -3571,10 +4017,11 @@ async fn auto_launch_kernel_attempt(
                                 Some(env)
                             }
                             Ok(None) => None,
-                            Err(()) => {
+                            Err(failure) => {
                                 reset_and_publish_prewarmed_acquire_error(
                                     room,
                                     env_source.as_str(),
+                                    failure,
                                 )
                                 .await;
                                 return None;
@@ -3597,6 +4044,7 @@ async fn auto_launch_kernel_attempt(
                     &daemon,
                     room,
                     metadata_snapshot.as_ref(),
+                    &mut conda_builder_tag,
                 )
                 .await
                 {
@@ -3607,8 +4055,13 @@ async fn auto_launch_kernel_attempt(
                         Some(env)
                     }
                     Ok(None) => None,
-                    Err(()) => {
-                        reset_and_publish_prewarmed_acquire_error(room, prewarmed.as_str()).await;
+                    Err(failure) => {
+                        reset_and_publish_prewarmed_acquire_error(
+                            room,
+                            prewarmed.as_str(),
+                            failure,
+                        )
+                        .await;
                         return None;
                     }
                 };
@@ -3914,8 +4367,36 @@ async fn auto_launch_kernel_attempt(
             let python = metadata_snapshot.as_ref().and_then(get_inline_conda_python);
             let python = python.as_deref();
 
-            // Fast path: check inline env cache first (instant on hit)
-            if let Some(cached) =
+            let builder = daemon
+                .conda_env_builder(room.id, Some(progress_handler.as_ref()))
+                .await;
+            if let Some(host) = builder.host() {
+                // The host builds the env from the declared channels (empty
+                // means the host's defaults). No rattler cache or pool reuse.
+                conda_builder_tag = builder.builder_tag();
+                let declared = metadata_snapshot
+                    .as_ref()
+                    .map(get_declared_inline_conda_channels)
+                    .unwrap_or_default();
+                match crate::conda_env_builder::prepare_inline_via_host(
+                    host,
+                    &deps,
+                    &declared,
+                    python,
+                    notebook_path_opt.as_deref(),
+                    progress_handler.clone(),
+                )
+                .await
+                {
+                    Ok(env) => (Some(env), Some(deps)),
+                    Err(e) => {
+                        reset_starting_state(room, None).await;
+                        publish_environment_prepare_failure(room, env_source.as_str(), &e.into());
+                        return None;
+                    }
+                }
+            } else if let Some(cached) =
+                // Fast path: check inline env cache first (instant on hit)
                 crate::inline_env::check_conda_inline_cache(&deps, &channels, python)
             {
                 info!(
@@ -4012,282 +4493,25 @@ async fn auto_launch_kernel_attempt(
             return None;
         };
 
-        // The directory is trusted, so a missing env is built here like uv
-        // and pixi build theirs. Trust is the consent; there is no second
-        // prompt for the build.
-        let detected_yml = crate::project_file::DetectedProjectFile {
-            path: yml_path.clone(),
-            kind: crate::project_file::ProjectFileKind::EnvironmentYml,
-        };
-        if let Some(decision) = missing_conda_env_yml_decision(&detected_yml) {
-            info!(
-                "[notebook-sync] Building conda env '{}' from trusted {:?}",
-                decision.label, detected_yml.path
-            );
-        }
-
-        let env_config = match crate::project_file::parse_environment_yml(&yml_path) {
-            Ok(config) => config,
-            Err(e) => {
-                let details = format!("Failed to parse environment.yml: {}", e);
-                error!("[notebook-sync] {}", details);
-                reset_and_publish_environment_launch_error(
-                    room,
-                    env_source.as_str(),
-                    Some(KernelErrorReason::EnvironmentPrepareFailed),
-                    &details,
-                )
-                .await;
-                return None;
-            }
-        };
-
-        // Track whether the env is daemon-owned (safe to auto-rebuild)
-        // vs. user-managed (prefix: field or pre-existing named env).
-        let (conda_prefix, is_daemon_owned_env) = if let Some(ref prefix) = env_config.prefix {
-            (prefix.clone(), false) // User-specified path — never auto-delete
-        } else if let Some(ref name) = env_config.name {
-            match crate::project_file::find_named_conda_env(name) {
-                Some(found) => (found, false), // Pre-existing user env — never auto-delete
-                None => (
-                    crate::project_file::default_conda_envs_dir().join(name),
-                    true,
-                ),
-            }
-        } else {
-            let cache_dir = crate::paths::default_cache_dir().join("conda-envs");
-            let conda_deps_tmp = kernel_env::CondaDependencies {
-                dependencies: env_config.dependencies.clone(),
-                channels: env_config.channels.clone(),
-                python: env_config.python.clone(),
-                env_id: None,
-            };
-            (
-                cache_dir.join(kernel_env::conda::compute_env_hash(&conda_deps_tmp)),
-                true,
-            )
-        };
-
-        let mut all_deps = env_config.dependencies.clone();
-        if let Some(crdt_deps) = metadata_snapshot.as_ref().and_then(get_inline_conda_deps) {
-            let base_names: std::collections::HashSet<String> = all_deps
-                .iter()
-                .map(|d| notebook_doc::metadata::extract_package_name(d).to_lowercase())
-                .collect();
-            for dep in &crdt_deps {
-                let name = notebook_doc::metadata::extract_package_name(dep).to_lowercase();
-                if !base_names.contains(&name) {
-                    all_deps.push(dep.clone());
-                }
-            }
-        }
-
-        let base_names: std::collections::HashSet<String> = all_deps
-            .iter()
-            .map(|d| notebook_doc::metadata::extract_package_name(d).to_lowercase())
-            .collect();
-        if !base_names.contains("ipykernel") {
-            all_deps.push("ipykernel".to_string());
-        }
-        if !base_names.contains("pip") {
-            all_deps.push("pip".to_string());
-        }
-
-        let channels = if env_config.channels.is_empty() {
-            vec!["conda-forge".to_string()]
-        } else {
-            env_config.channels.clone()
-        };
-
-        let env_name_display = env_config.name.as_deref().unwrap_or("<unnamed>");
-        info!(
-            "[notebook-sync] conda:env_yml: env '{}' at {:?} with {} deps",
-            env_name_display,
-            conda_prefix,
-            all_deps.len()
-        );
-
-        let conda_deps = kernel_env::CondaDependencies {
-            dependencies: all_deps,
-            channels,
-            python: env_config.python.clone(),
-            env_id: None,
-        };
-
-        let python_path = crate::project_file::conda_python_path(&conda_prefix);
-
-        // Check for Python version mismatch: if environment.yaml
-        // requests e.g. python=3.12 but the existing env has 3.14,
-        // the env needs rebuilding. Only auto-rebuild daemon-owned
-        // envs (cache/hash paths). For user-managed envs (prefix:
-        // field or pre-existing named env), surface an error so the
-        // user can rebuild manually.
-        let python_version_ok = if python_path.exists() {
-            if let Some(ref requested) = env_config.python {
-                let matches = kernel_env::conda::installed_python_matches_constraint(
-                    &conda_prefix,
-                    requested,
-                );
-                if !matches {
-                    let installed =
-                        kernel_env::conda::detect_installed_python_version(&conda_prefix)
-                            .unwrap_or_else(|| "unknown".to_string());
-                    if is_daemon_owned_env {
-                        warn!(
-                            "[notebook-sync] conda:env_yml Python mismatch: \
-                             environment.yaml requests python={} but env has {}; \
-                             rebuilding daemon-owned env",
-                            requested, installed
-                        );
-                        if let Err(e) = tokio::fs::remove_dir_all(&conda_prefix).await {
-                            warn!(
-                                "[notebook-sync] Failed to remove mismatched env {:?}: {}",
-                                conda_prefix, e
-                            );
-                        }
-                        false
-                    } else {
-                        let details = format!(
-                            "Conda env {:?} has Python {} but environment.yml requests \
-                             python={}. This is a user-managed env — rebuild it manually \
-                             with: conda env remove -n {} && conda env create -f environment.yml",
-                            conda_prefix,
-                            installed,
-                            requested,
-                            env_config.name.as_deref().unwrap_or("<env>"),
-                        );
-                        warn!("[notebook-sync] {}", details);
-                        reset_and_publish_environment_launch_error(
-                            room,
-                            env_source.as_str(),
-                            None,
-                            &details,
-                        )
-                        .await;
-                        return None;
-                    }
-                } else {
-                    true
-                }
-            } else {
-                true // No python constraint → any version is fine
-            }
-        } else {
-            false // No existing env
-        };
-
-        // Re-check python_path after potential env removal
-        let python_path = crate::project_file::conda_python_path(&conda_prefix);
-
-        if python_path.exists() && python_version_ok {
-            // Existing env with correct Python — sync deps into it
-            let conda_env = kernel_env::CondaEnvironment {
-                env_path: conda_prefix.clone(),
-                python_path: python_path.clone(),
-            };
-            if let Err(e) = kernel_env::conda::sync_dependencies(
-                &conda_env,
-                &conda_deps,
-                progress_handler.clone(),
-            )
-            .await
-            {
-                let details = format!("conda:env_yml sync into existing env failed: {}", e);
-                error!("[notebook-sync] {}", details);
-                reset_and_publish_environment_launch_error(
-                    room,
-                    env_source.as_str(),
-                    Some(KernelErrorReason::CondaEnvBuildFailed),
-                    &details,
-                )
-                .await;
-                return None;
-            }
-            // The banner stays lit until a terminal phase is written. Emit Ready so
-            // it clears whether the sync completed or we fell through to the existing env.
-            progress_handler.on_progress(
-                "conda",
-                kernel_env::EnvProgressPhase::Ready {
-                    env_path: conda_prefix.to_string_lossy().into_owned(),
-                    python_path: python_path.to_string_lossy().into_owned(),
-                },
-            );
-            let env = Some(crate::PooledEnv {
-                env_type: crate::EnvType::Conda,
-                venv_path: conda_prefix,
-                python_path,
-                prewarmed_packages: vec![],
-            });
-            (
-                env,
-                metadata_snapshot.as_ref().and_then(get_inline_conda_deps),
-            )
-        } else {
-            let parent = conda_prefix
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("/tmp"));
-            if let Err(e) = tokio::fs::create_dir_all(parent).await {
-                let details = format!("Failed to create conda envs directory {:?}: {}", parent, e);
-                error!("[notebook-sync] {}", details);
-                reset_and_publish_environment_launch_error(
-                    room,
-                    env_source.as_str(),
-                    Some(KernelErrorReason::CondaEnvBuildFailed),
-                    &details,
-                )
-                .await;
-                return None;
-            }
-
-            match kernel_env::conda::prepare_environment_in(
-                &conda_deps,
-                parent,
-                progress_handler.clone(),
-            )
-            .await
-            {
-                Ok(prepared) => {
-                    let final_prefix = if prepared.env_path != conda_prefix {
-                        match tokio::fs::rename(&prepared.env_path, &conda_prefix).await {
-                            Ok(()) => conda_prefix.clone(),
-                            Err(e) => {
-                                warn!(
-                                    "[notebook-sync] Failed to rename {:?} -> {:?}: {}, using hash path",
-                                    prepared.env_path, conda_prefix, e
-                                );
-                                prepared.env_path
-                            }
-                        }
-                    } else {
-                        prepared.env_path
-                    };
-                    let python = crate::project_file::conda_python_path(&final_prefix);
-                    let env = Some(crate::PooledEnv {
-                        env_type: crate::EnvType::Conda,
-                        venv_path: final_prefix,
-                        python_path: python,
-                        prewarmed_packages: vec![],
-                    });
-                    (
-                        env,
-                        metadata_snapshot.as_ref().and_then(get_inline_conda_deps),
-                    )
-                }
-                Err(e) => {
-                    let details = format!(
-                        "Failed to create conda env '{}' from environment.yml: {}",
-                        env_name_display, e
-                    );
-                    error!("[notebook-sync] {}", details);
-                    reset_and_publish_environment_launch_error(
-                        room,
-                        env_source.as_str(),
-                        Some(KernelErrorReason::CondaEnvBuildFailed),
-                        &details,
-                    )
+        let builder = daemon
+            .conda_env_builder(room.id, Some(progress_handler.as_ref()))
+            .await;
+        conda_builder_tag = builder.builder_tag();
+        let inline_conda_deps = metadata_snapshot.as_ref().and_then(get_inline_conda_deps);
+        match crate::conda_env_builder::prepare_env_yml_environment(
+            &builder,
+            &yml_path,
+            inline_conda_deps.as_deref(),
+            notebook_path_opt.as_deref(),
+            progress_handler.clone(),
+        )
+        .await
+        {
+            Ok(env) => (Some(env), inline_conda_deps),
+            Err(failure) => {
+                reset_and_publish_environment_prepare_failure(room, env_source.as_str(), &failure)
                     .await;
-                    return None;
-                }
+                return None;
             }
         }
     } else if matches!(env_source, EnvSource::Inline(PackageManager::Pixi)) {
@@ -4479,7 +4703,7 @@ async fn auto_launch_kernel_attempt(
             matches!(env_source, EnvSource::Prewarmed(PackageManager::Conda))
         }
     });
-    let launched_config = build_launched_config(
+    let mut launched_config = build_launched_config(
         kernel_type,
         env_source.as_str(),
         inline_deps.as_deref(),
@@ -4491,6 +4715,20 @@ async fn auto_launch_kernel_attempt(
         feature_flags,
         captured_for_config,
     );
+    launched_config.conda_environment_host = conda_builder_tag.clone();
+    if conda_builder_tag.is_some() && launched_config.conda_channels.is_some() {
+        launched_config.conda_channels = Some(
+            metadata_snapshot
+                .as_ref()
+                .map(get_declared_inline_conda_channels)
+                .unwrap_or_default(),
+        );
+    }
+    // Host-built captured envs are re-created through the host, never by
+    // rattler's captured repair.
+    let captured_for_repair = captured_for_config.filter(|_| conda_builder_tag.is_none());
+    // The environment is ready; drop any error from an earlier attempt.
+    clear_env_error(room);
 
     if attempt.is_cancelled() {
         debug!("[notebook-sync] Auto-launch cancelled before runtime agent spawn");
@@ -4659,7 +4897,7 @@ async fn auto_launch_kernel_attempt(
                 launch_env_vars.extend(crate::pixi_project::pixi_frozen_env_vars(pixi_toml_frozen));
                 match send_runtime_agent_request_with_captured_env_repair(
                     room,
-                    captured_for_config,
+                    captured_for_repair,
                     |kernel_ports| notebook_protocol::protocol::RuntimeAgentRequest::LaunchKernel {
                         kernel_type: kernel_type.to_string(),
                         env_source: env_source.clone(),
@@ -5259,7 +5497,20 @@ pub(crate) async fn promote_inline_deps_to_project(
 ///
 /// Only supported for UV inline dependencies when there are only additions (no removals).
 /// Conda and other env types fall back to restart.
+#[cfg(test)]
 pub(crate) async fn handle_sync_environment(room: &NotebookRoom) -> NotebookResponse {
+    handle_sync_environment_with_host(room, None).await
+}
+
+/// Hot-install new packages into the running kernel's environment.
+///
+/// `environment_host` is the registered environment host, if any. Conda
+/// package changes go through it while it is registered, and always for an
+/// environment it built; they never fall back to rattler in those cases.
+pub(crate) async fn handle_sync_environment_with_host(
+    room: &NotebookRoom,
+    environment_host: Option<crate::environment_host::EnvironmentHostHandle>,
+) -> NotebookResponse {
     // Read launched config from room
     let launched = {
         let guard = room.runtime_agent_launched_config.read().await;
@@ -5406,6 +5657,26 @@ pub(crate) async fn handle_sync_environment(room: &NotebookRoom) -> NotebookResp
         };
     }
 
+    if matches!(env_kind, notebook_protocol::protocol::EnvKind::Conda { .. }) {
+        let target = match (environment_host, launched.conda_environment_host.as_deref()) {
+            (Some(host), _) => Some(Ok(host)),
+            (None, Some(tag)) => Some(Err(
+                crate::environment_host::EnvironmentHostError::not_registered(tag),
+            )),
+            (None, None) => None,
+        };
+        if let Some(target) = target {
+            return sync_conda_via_host(
+                room,
+                &launched,
+                &current_metadata,
+                packages_to_install,
+                target,
+            )
+            .await;
+        }
+    }
+
     // Send SyncEnvironment to the runtime agent
     let sync_request =
         notebook_protocol::protocol::RuntimeAgentRequest::SyncEnvironment(env_kind.clone());
@@ -5480,6 +5751,107 @@ pub(crate) async fn handle_sync_environment(room: &NotebookRoom) -> NotebookResp
                 e
             ))
         }
+    }
+}
+
+/// Conda hot-sync through an environment host: ask it to bring the running
+/// prefix to the full desired set, then do the bookkeeping the runtime
+/// agent's success path does.
+async fn sync_conda_via_host(
+    room: &NotebookRoom,
+    launched: &LaunchedEnvConfig,
+    current_metadata: &NotebookMetadataSnapshot,
+    added: Vec<String>,
+    target: Result<
+        crate::environment_host::EnvironmentHostHandle,
+        crate::environment_host::EnvironmentHostError,
+    >,
+) -> NotebookResponse {
+    let fail = |error: crate::environment_host::EnvironmentHostError| {
+        error!("[notebook-sync] SyncEnvironment via host failed: {}", error);
+        if let Err(e) = room
+            .state
+            .with_doc(|sd| sd.set_env_error(Some(&error.to_env_error())))
+        {
+            warn!("[runtime-state] {}", e);
+        }
+        NotebookResponse::SyncEnvironmentFailed {
+            error: error.to_string(),
+            needs_restart: false,
+        }
+    };
+    let host = match target {
+        Ok(host) => host,
+        Err(error) => return fail(error),
+    };
+    let Some(prefix) = launched.venv_path.clone() else {
+        return NotebookResponse::SyncEnvironmentFailed {
+            error: "The running kernel has no conda environment to install into".to_string(),
+            needs_restart: true,
+        };
+    };
+
+    let mut desired = launched.conda_deps.clone().unwrap_or_default();
+    for pkg in &added {
+        if !desired.contains(pkg) {
+            desired.push(pkg.clone());
+        }
+    }
+    let channels = get_declared_inline_conda_channels(current_metadata);
+    let python = get_inline_conda_python(current_metadata);
+    let progress: std::sync::Arc<dyn kernel_env::ProgressHandler> = std::sync::Arc::new(
+        crate::inline_env::RuntimeDocProgressHandler::new(room.state.clone()),
+    );
+    if let Err(error) = crate::conda_env_builder::install_via_host(
+        &host,
+        &prefix,
+        &desired,
+        &channels,
+        python.as_deref(),
+        progress.clone(),
+    )
+    .await
+    {
+        progress.on_progress(
+            "conda",
+            kernel_env::EnvProgressPhase::Error {
+                message: error.to_string(),
+            },
+        );
+        return fail(error);
+    }
+    progress.on_progress(
+        "conda",
+        kernel_env::EnvProgressPhase::Ready {
+            env_path: prefix.to_string_lossy().into_owned(),
+            python_path: crate::project_file::conda_python_path(&prefix)
+                .to_string_lossy()
+                .into_owned(),
+        },
+    );
+
+    {
+        let mut lc = room.runtime_agent_launched_config.write().await;
+        if let Some(ref mut config) = *lc {
+            let deps = config.conda_deps.get_or_insert_with(Vec::new);
+            for pkg in &added {
+                if !deps.contains(pkg) {
+                    deps.push(pkg.clone());
+                }
+            }
+            if config.conda_environment_host.is_none() {
+                config.conda_environment_host = Some(host.builder_tag());
+            }
+        }
+    }
+    if let Err(e) = room.state.with_doc(|sd| {
+        sd.set_env_sync(true, &[], &[], false, false)?;
+        sd.set_env_error(None)
+    }) {
+        warn!("[runtime-state] {}", e);
+    }
+    NotebookResponse::SyncEnvironmentComplete {
+        synced_packages: added,
     }
 }
 

@@ -5,12 +5,26 @@
 //! enough to warrant its own file in a follow-up; the wrapper is here so the
 //! dispatcher reads uniformly.
 
-use crate::notebook_sync_server::{handle_sync_environment, NotebookRoom};
+use crate::environment_host::EnvironmentHostHandle;
+#[cfg(test)]
+use crate::notebook_sync_server::handle_sync_environment;
+use crate::notebook_sync_server::{handle_sync_environment_with_host, NotebookRoom};
 use crate::protocol::{DependencyGuard, NotebookResponse};
 use crate::requests::guarded;
 
+#[cfg(test)]
 pub(crate) async fn handle(
     room: &NotebookRoom,
+    guard: Option<DependencyGuard>,
+) -> NotebookResponse {
+    handle_with_host(room, None, guard).await
+}
+
+/// Handle `SyncEnvironment`. `environment_host` is the registered
+/// environment host, if any; conda package changes go through it.
+pub(crate) async fn handle_with_host(
+    room: &NotebookRoom,
+    environment_host: Option<EnvironmentHostHandle>,
     guard: Option<DependencyGuard>,
 ) -> NotebookResponse {
     let _sync_lease = match room.local_environment_selection.begin_sync() {
@@ -45,7 +59,7 @@ pub(crate) async fn handle(
         }
     }
 
-    handle_sync_environment(room).await
+    handle_sync_environment_with_host(room, environment_host).await
 }
 
 #[cfg(test)]

@@ -181,6 +181,12 @@ pub struct DaemonConfig {
     /// so a window reload does not bounce the claim. `None` uses
     /// `FILE_CLAIM_RELEASE_GRACE` (60s). Tests shrink it.
     pub file_claim_release_grace_ms: Option<u64>,
+    /// How long, from daemon start, conda pool warming and conda environment
+    /// builds wait for an environment host to register before falling back to
+    /// the built-in solver. `None` or zero disables the hold. Set by
+    /// `runtimed run --environment-host-grace-secs` or
+    /// `RUNTIMED_ENVIRONMENT_HOST_GRACE_SECS`.
+    pub environment_host_grace: Option<std::time::Duration>,
 }
 
 impl Default for DaemonConfig {
@@ -210,6 +216,7 @@ impl Default for DaemonConfig {
             runtime_agent_exe: None,
             file_claims_dir: None,
             file_claim_release_grace_ms: None,
+            environment_host_grace: None,
         }
     }
 }
@@ -1312,6 +1319,8 @@ pub struct Daemon {
     /// Shared in-memory Automerge settings document for live sync.
     pub(crate) settings: Arc<RwLock<SettingsDoc>>,
     host_telemetry: tokio::sync::OnceCell<crate::host_telemetry::HostTelemetry>,
+    /// Embedding application that builds conda environments while registered.
+    pub(crate) environment_host: Arc<crate::environment_host::EnvironmentHostRegistry>,
     /// Broadcast channel to notify sync connections of settings changes.
     settings_changed: tokio::sync::broadcast::Sender<()>,
     /// Global Automerge pool state document (daemon-authoritative, ephemeral).
@@ -1512,6 +1521,43 @@ impl Daemon {
         self.settings.read().await.get_all().feature_flags()
     }
 
+    /// New conda notebooks created while an environment host is registered
+    /// record `channels: []` (host default) instead of `["conda-forge"]`.
+    fn apply_environment_host_channel_default(&self, doc: &mut notebook_doc::NotebookDoc) {
+        if self.environment_host.current().is_none() {
+            return;
+        }
+        if let Err(error) = crate::notebook_sync_server::apply_environment_host_channel_default(doc)
+        {
+            warn!("[env-host] {error}");
+        }
+    }
+
+    /// The environment host registered right now, without waiting for the
+    /// startup grace period. Use for cheap routing decisions; use
+    /// [`Self::conda_env_builder`] before building anything.
+    pub(crate) fn current_environment_host(
+        &self,
+    ) -> Option<crate::environment_host::EnvironmentHostHandle> {
+        self.environment_host.current()
+    }
+
+    /// Who builds the next conda environment for `notebook_id`. During the
+    /// startup grace period this waits (reporting progress) for a host to
+    /// register; afterwards it answers immediately.
+    pub(crate) async fn conda_env_builder(
+        &self,
+        notebook_id: uuid::Uuid,
+        progress: Option<&dyn kernel_env::ProgressHandler>,
+    ) -> crate::conda_env_builder::CondaEnvBuilder {
+        match self.environment_host.wait_for_host(progress).await {
+            Some(host) => {
+                crate::conda_env_builder::CondaEnvBuilder::Host(host.for_notebook(notebook_id))
+            }
+            None => crate::conda_env_builder::CondaEnvBuilder::Builtin,
+        }
+    }
+
     /// Release a pool lease after ownership has transferred to a runtime,
     /// cache, return path, or explicit delete path.
     pub(crate) async fn release_pool_lease(&self, env_type: EnvType, path: &Path) {
@@ -1686,10 +1732,21 @@ impl Daemon {
         let initial_pool_settings = settings.get_all();
         let initial_uv_pool_size =
             effective_pool_target(config.uv_pool_size, initial_pool_settings.uv_pool_size);
-        let initial_conda_pool_size = effective_pool_target(
-            config.conda_pool_size,
-            initial_pool_settings.conda_pool_size,
+        let environment_host = Arc::new(
+            crate::environment_host::EnvironmentHostRegistry::for_daemon(
+                config.environment_host_grace,
+            ),
         );
+        // While the startup grace holds conda work, the pool starts empty;
+        // the warming loop raises the target once conda warming may run.
+        let initial_conda_pool_size = if environment_host.conda_pool_blocked() {
+            0
+        } else {
+            effective_pool_target(
+                config.conda_pool_size,
+                initial_pool_settings.conda_pool_size,
+            )
+        };
         let initial_pixi_pool_size =
             effective_pool_target(config.pixi_pool_size, initial_pool_settings.pixi_pool_size);
 
@@ -1707,6 +1764,7 @@ impl Daemon {
             _lock: lock,
             settings: Arc::new(RwLock::new(settings)),
             host_telemetry: tokio::sync::OnceCell::new(),
+            environment_host,
             settings_changed,
             pool_doc,
             pool_doc_changed,
@@ -2030,6 +2088,7 @@ impl Daemon {
         Response::DaemonInfo {
             host_telemetry: true,
             host_telemetry_enabled: crate::host_telemetry::emission_enabled(),
+            environment_host: Some(self.environment_host.info()),
             protocol_version: notebook_protocol::connection::PROTOCOL_VERSION.into(),
             daemon_api_version: runtimed_client::protocol::DAEMON_API_VERSION,
             daemon_version: crate::daemon_version().to_string(),
@@ -3020,6 +3079,15 @@ impl Daemon {
 
         match handshake {
             Handshake::Pool => self.handle_pool_connection(stream).await,
+            Handshake::EnvironmentHost { host_id, builder } => {
+                crate::environment_host::serve_connection(
+                    self.environment_host.clone(),
+                    host_id,
+                    builder,
+                    stream,
+                )
+                .await
+            }
             Handshake::SettingsSync => {
                 let (reader, writer) = tokio::io::split(stream);
                 let changed_tx = self.settings_changed.clone();
@@ -4255,6 +4323,7 @@ impl Daemon {
                         Ok(_cell_id) => {
                             info!("[runtimed] Created new notebook at {}", path);
                             created_new_at_path = true;
+                            self.apply_environment_host_channel_default(&mut doc);
                         }
                         Err(e) => {
                             error!(
@@ -4537,6 +4606,7 @@ impl Daemon {
                 ) {
                     Ok(_) => {
                         fresh = true;
+                        self.apply_environment_host_channel_default(&mut doc);
                     }
                     Err(e) => {
                         err = Some(e);
@@ -7053,8 +7123,15 @@ impl Daemon {
             let (target, expected_packages) = {
                 let settings = self.settings.read().await;
                 let synced = settings.get_all();
-                let target =
-                    effective_pool_target(self.config.conda_pool_size, synced.conda_pool_size);
+                // While an environment host builds conda environments, or
+                // during its startup grace period, rattler must not warm
+                // anything: the pool would download from channels the host
+                // never checked.
+                let target = if self.environment_host.conda_pool_blocked() {
+                    0
+                } else {
+                    effective_pool_target(self.config.conda_pool_size, synced.conda_pool_size)
+                };
                 let pkgs = conda_prewarmed_packages(
                     &synced.conda.default_packages,
                     synced.install_default_data_packages,

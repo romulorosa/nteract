@@ -1719,6 +1719,27 @@ pub fn create_empty_notebook(
     Ok(env_id)
 }
 
+/// While an environment host is registered, a new conda notebook records no
+/// channels: an empty list means "the host's default channels", so the
+/// notebook does not pin `conda-forge` behind the host's back. Only rewrites
+/// the untouched `["conda-forge"]` default. Returns whether it changed the
+/// document.
+pub fn apply_environment_host_channel_default(doc: &mut NotebookDoc) -> Result<bool, String> {
+    let Some(mut snapshot) = doc.get_metadata_snapshot() else {
+        return Ok(false);
+    };
+    let Some(conda) = snapshot.runt.conda.as_mut() else {
+        return Ok(false);
+    };
+    if conda.channels != ["conda-forge"] {
+        return Ok(false);
+    }
+    conda.channels.clear();
+    doc.set_metadata_snapshot(&snapshot)
+        .map_err(|e| format!("Failed to set metadata: {}", e))?;
+    Ok(true)
+}
+
 /// Build default metadata for a new notebook based on runtime.
 ///
 /// Package manager resolution priority:

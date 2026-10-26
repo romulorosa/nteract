@@ -14,6 +14,17 @@ pub enum Handshake {
     Pool,
     /// Automerge settings sync.
     SettingsSync,
+    /// Environment host: a long-lived, bidirectional connection on which an
+    /// embedding application registers to build conda environments for the
+    /// daemon. The frames that follow the handshake are defined in
+    /// `runtimed_client::environment_host`.
+    EnvironmentHost {
+        /// Stable slug of the embedding application (lowercase ASCII letters,
+        /// digits, `-`), for example `kilo-desktop`.
+        host_id: String,
+        /// The backend that builds the environments.
+        builder: EnvironmentHostBuilder,
+    },
     /// Automerge notebook sync (per-notebook room).
     ///
     /// The optional `protocol` field is accepted for version negotiation.
@@ -101,6 +112,20 @@ pub enum Handshake {
     /// The newtype body serializes flattened next to the `channel` tag, so
     /// the wire shape is identical to inline variant fields.
     CreateNotebook(CreateNotebookRequest),
+}
+
+/// Identity of the backend an environment host uses to build environments.
+///
+/// `id` is part of the cache key for every environment the host builds, so
+/// switching backends never reuses environments resolved differently.
+/// `version` is informational only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentHostBuilder {
+    /// Stable slug of the builder (same rules as `host_id`).
+    pub id: String,
+    /// Builder version, for logs and diagnostics. Never part of a cache key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// Request body of the `CreateNotebook` handshake.

@@ -166,6 +166,11 @@ pub enum Response {
         host_telemetry: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         host_telemetry_enabled: bool,
+        /// Present when the daemon accepts `Handshake::EnvironmentHost`
+        /// registrations; names the active host, if any. See
+        /// [`crate::environment_host`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment_host: Option<crate::environment_host::EnvironmentHostInfo>,
         /// Numeric protocol version (matches `PROTOCOL_VERSION`).
         protocol_version: u32,
         /// Semantic daemon API version. Missing on pre-versioned daemons and

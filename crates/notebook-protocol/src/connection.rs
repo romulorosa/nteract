@@ -19,8 +19,8 @@ pub use framing::{
 
 pub use handshake::{
     recv_typed_bootstrap_frame, send_typed_bootstrap_frame, ConnectionBootstrap,
-    CreateNotebookRequest, Handshake, NotebookConnectionInfo, ProtocolCapabilities,
-    PutBlobCapability, PROTOCOL_V4, PROTOCOL_VERSION,
+    CreateNotebookRequest, EnvironmentHostBuilder, Handshake, NotebookConnectionInfo,
+    ProtocolCapabilities, PutBlobCapability, PROTOCOL_V4, PROTOCOL_VERSION,
 };
 
 #[cfg(windows)]
@@ -163,6 +163,20 @@ mod tests {
         // SettingsSync
         let json = serde_json::to_string(&Handshake::SettingsSync).unwrap();
         assert_eq!(json, r#"{"channel":"settings_sync"}"#);
+
+        // EnvironmentHost
+        let json = serde_json::to_string(&Handshake::EnvironmentHost {
+            host_id: "kilo-desktop".into(),
+            builder: EnvironmentHostBuilder {
+                id: "anaconda-desktop-bridge".into(),
+                version: None,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"channel":"environment_host","host_id":"kilo-desktop","builder":{"id":"anaconda-desktop-bridge"}}"#
+        );
 
         // NotebookSync (without protocol - should omit the field)
         let json = serde_json::to_string(&Handshake::NotebookSync {

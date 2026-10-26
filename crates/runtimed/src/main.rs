@@ -92,6 +92,13 @@ enum Commands {
         )]
         pixi_pool_size: usize,
 
+        /// Hold conda pool warming and conda environment builds for up to
+        /// this many seconds after start, until an environment host
+        /// registers. After that, conda environments use the built-in solver.
+        /// Defaults to `RUNTIMED_ENVIRONMENT_HOST_GRACE_SECS` when set.
+        #[arg(long)]
+        environment_host_grace_secs: Option<u64>,
+
         /// Override canonical settings JSON path.
         #[arg(long, hide = true)]
         settings_json: Option<PathBuf>,
@@ -479,6 +486,7 @@ async fn main() -> anyhow::Result<()> {
                 uv_pool_size,
                 conda_pool_size,
                 pixi_pool_size,
+                environment_host_grace_secs,
                 settings_json,
             ) = match cli.command {
                 Some(Commands::Run {
@@ -488,6 +496,7 @@ async fn main() -> anyhow::Result<()> {
                     uv_pool_size,
                     conda_pool_size,
                     pixi_pool_size,
+                    environment_host_grace_secs,
                     settings_json,
                 }) => (
                     socket,
@@ -496,6 +505,7 @@ async fn main() -> anyhow::Result<()> {
                     uv_pool_size,
                     conda_pool_size,
                     pixi_pool_size,
+                    environment_host_grace_secs,
                     settings_json,
                 ),
                 _ => (
@@ -506,8 +516,14 @@ async fn main() -> anyhow::Result<()> {
                     runtimed_client::settings_doc::DEFAULT_CONDA_POOL_SIZE as usize,
                     runtimed_client::settings_doc::DEFAULT_PIXI_POOL_SIZE as usize,
                     None,
+                    None,
                 ),
             };
+            let environment_host_grace_secs = environment_host_grace_secs.or_else(|| {
+                std::env::var("RUNTIMED_ENVIRONMENT_HOST_GRACE_SECS")
+                    .ok()
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+            });
 
             let config = DaemonConfig {
                 socket_path: socket.unwrap_or_else(runt_workspace::default_socket_path),
@@ -518,6 +534,9 @@ async fn main() -> anyhow::Result<()> {
                 conda_pool_size,
                 pixi_pool_size,
                 settings_json_path: settings_json,
+                environment_host_grace: environment_host_grace_secs
+                    .filter(|secs| *secs > 0)
+                    .map(std::time::Duration::from_secs),
                 ..Default::default()
             };
 

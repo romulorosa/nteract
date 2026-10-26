@@ -87,9 +87,21 @@ fn is_conda_base_package(dep: &str) -> bool {
 /// identical when `env_id` is `Some` — no on-disk migration needed when
 /// PR 2 switches callers.
 pub fn compute_unified_env_hash(deps: &CondaDependencies, env_id: &str) -> String {
+    compute_unified_env_hash_for_builder(deps, env_id, None)
+}
+
+/// [`compute_unified_env_hash`] for an environment built by an external
+/// builder (an environment host). `builder_tag` identifies the builder, for
+/// example `kilo-desktop/anaconda-desktop-bridge`; `None` gives exactly the
+/// same hash as [`compute_unified_env_hash`].
+pub fn compute_unified_env_hash_for_builder(
+    deps: &CondaDependencies,
+    env_id: &str,
+    builder_tag: Option<&str>,
+) -> String {
     let mut with_id = deps.clone();
     with_id.env_id = Some(env_id.to_string());
-    compute_env_hash(&with_id)
+    compute_env_hash_for_builder(&with_id, builder_tag)
 }
 
 /// Compute a stable cache key for the given dependencies.
@@ -97,6 +109,14 @@ pub fn compute_unified_env_hash(deps: &CondaDependencies, env_id: &str) -> Strin
 /// The hash includes sorted deps, ordered channels, python constraint,
 /// and env_id (for per-notebook isolation).
 pub fn compute_env_hash(deps: &CondaDependencies) -> String {
+    compute_env_hash_for_builder(deps, None)
+}
+
+/// [`compute_env_hash`] with an optional builder tag. Environments built by
+/// different builders never share a prefix, because each builder resolves
+/// channels, credentials, and policies its own way. `None` keeps the
+/// rattler-built hash unchanged.
+pub fn compute_env_hash_for_builder(deps: &CondaDependencies, builder_tag: Option<&str>) -> String {
     let mut hasher = Sha256::new();
 
     let mut sorted_deps = deps.dependencies.clone();
@@ -136,6 +156,12 @@ pub fn compute_env_hash(deps: &CondaDependencies) -> String {
         })
     {
         hasher.update(b"anaconda-channel-aliases:v1\n");
+    }
+
+    if let Some(tag) = builder_tag {
+        hasher.update(b"builder:");
+        hasher.update(tag.as_bytes());
+        hasher.update(b"\n");
     }
 
     if let Some(ref env_id) = deps.env_id {
@@ -1465,6 +1491,28 @@ mod tests {
         let h1 = compute_unified_env_hash(&deps, "notebook-1");
         let h2 = compute_unified_env_hash(&deps, "notebook-2");
         assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn builder_tag_separates_hashes_and_none_is_unchanged() {
+        let deps = CondaDependencies {
+            dependencies: vec!["numpy".into()],
+            channels: vec![],
+            python: None,
+            env_id: None,
+        };
+        assert_eq!(
+            compute_env_hash_for_builder(&deps, None),
+            compute_env_hash(&deps)
+        );
+        assert_eq!(
+            compute_unified_env_hash_for_builder(&deps, "nb", None),
+            compute_unified_env_hash(&deps, "nb")
+        );
+        let a = compute_unified_env_hash_for_builder(&deps, "nb", Some("host-a/builder-a"));
+        let b = compute_unified_env_hash_for_builder(&deps, "nb", Some("host-a/builder-b"));
+        assert_ne!(a, compute_unified_env_hash(&deps, "nb"));
+        assert_ne!(a, b);
     }
 
     #[test]

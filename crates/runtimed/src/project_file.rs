@@ -168,7 +168,12 @@ pub fn pixi_toml_has_ipykernel(path: &Path) -> bool {
 #[derive(Debug, Clone)]
 pub struct EnvironmentYmlConfig {
     pub dependencies: Vec<String>,
+    /// Channels for the built-in solver: the declared channels, or
+    /// `defaults` when the file declares none.
     pub channels: Vec<String>,
+    /// Channels exactly as declared in the file, possibly empty. An
+    /// environment host resolves an empty list with its own configuration.
+    pub declared_channels: Vec<String>,
     pub python: Option<String>,
     pub name: Option<String>,
     /// Explicit prefix path from `prefix:` field (alternative to `name:`).
@@ -322,7 +327,7 @@ pub fn parse_environment_yml(path: &Path) -> Result<EnvironmentYmlConfig, String
 }
 
 /// Parse environment.yml content (testable without filesystem).
-fn parse_environment_yml_content(content: &str) -> Result<EnvironmentYmlConfig, String> {
+pub(crate) fn parse_environment_yml_content(content: &str) -> Result<EnvironmentYmlConfig, String> {
     use rattler_conda_types::EnvironmentYaml;
 
     let env = EnvironmentYaml::from_yaml_str(content)
@@ -355,15 +360,17 @@ fn parse_environment_yml_content(content: &str) -> Result<EnvironmentYmlConfig, 
         }
     }
 
-    let channels: Vec<String> = if env.channels.is_empty() {
+    let declared_channels: Vec<String> = env.channels.iter().map(|c| c.to_string()).collect();
+    let channels: Vec<String> = if declared_channels.is_empty() {
         vec!["defaults".to_string()]
     } else {
-        env.channels.iter().map(|c| c.to_string()).collect()
+        declared_channels.clone()
     };
 
     Ok(EnvironmentYmlConfig {
         dependencies,
         channels,
+        declared_channels,
         python,
         name: env.name,
         prefix: env.prefix,

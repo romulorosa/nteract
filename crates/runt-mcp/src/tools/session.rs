@@ -350,6 +350,12 @@ fn read_runtime_info(handle: &notebook_sync::handle::DocHandle) -> serde_json::V
                     serde_json::json!(state.env.prewarmed_packages),
                 );
             }
+            // Structured environment failure, for example an environment
+            // host refusing a package (policy) or failing to solve. Agents
+            // should show `message` and `items` to the user.
+            if let Some(error) = state.env.error.as_ref() {
+                info.insert("env_error".into(), serde_json::json!(error));
+            }
             // Error surface (#2157): when the kernel is in an error or
             // decision-pending state, MCP clients get both the typed
             // reason (stable for programmatic handling) and the
@@ -485,6 +491,9 @@ fn projected_runtime_info(projection: &NotebookProjection) -> serde_json::Value 
             "prewarmed_packages".into(),
             serde_json::json!(runtime.env.prewarmed_packages),
         );
+    }
+    if let Some(error) = runtime.env.error.as_ref() {
+        info.insert("env_error".into(), serde_json::json!(error));
     }
     if !runtime.trust.status.is_empty() {
         info.insert(
@@ -3313,6 +3322,7 @@ mod tests {
                                 Request::GetDaemonInfo => Response::DaemonInfo {
                                     host_telemetry: false,
                                     host_telemetry_enabled: false,
+                                    environment_host: None,
                                     protocol_version: connection::PROTOCOL_VERSION.into(),
                                     daemon_api_version:
                                         runtimed_client::protocol::DAEMON_API_VERSION,

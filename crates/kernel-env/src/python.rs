@@ -9,6 +9,9 @@ use rattler_conda_types::{MatchSpec, ParseMatchSpecOptions, ParseStrictness, Ver
 /// conda-forge builds use e.g. `0_cp314` (GIL) or `0_cp314t` (free-threaded).
 const GIL_ABI_CONSTRAINT: &str = "python_abi[build='^.*_cp[0-9]+$']";
 
+/// Python spec added to managed solves when the request names no Python.
+pub const DEFAULT_PYTHON_SPEC: &str = "python>=3.13";
+
 /// Normalize channel aliases and Python shorthand for creation and sync.
 pub(crate) fn parse_specs(packages: &[String]) -> Result<Vec<MatchSpec>> {
     let mut specs = packages
@@ -69,7 +72,7 @@ pub fn solve_specs(packages: &[String]) -> Result<(Vec<MatchSpec>, Vec<MatchSpec
             .is_some_and(|name| name.as_normalized() == "python")
     }) {
         specs.push(MatchSpec::from_str(
-            "python>=3.13",
+            DEFAULT_PYTHON_SPEC,
             ParseMatchSpecOptions::strict(),
         )?);
     }

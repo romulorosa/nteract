@@ -23,6 +23,7 @@
 use napi_derive::napi;
 
 mod arrow_ipc;
+mod environment_host;
 mod error;
 mod parquet;
 mod project_files;
@@ -32,6 +33,10 @@ mod telemetry;
 
 pub use arrow_ipc::{
     read_arrow_chunks, read_arrow_file, summarize_arrow_chunks, summarize_arrow_file,
+};
+pub use environment_host::{
+    open_environment_host_registration, EnvironmentHostRegistration,
+    OpenEnvironmentHostRegistrationOptions,
 };
 pub use error::NodeError;
 pub use parquet::{read_parquet_file, summarize_parquet_file};
