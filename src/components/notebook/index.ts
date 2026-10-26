@@ -148,10 +148,13 @@ export {
 export { DebugBanner, type DebugBannerProps } from "./DebugBanner";
 export {
   ComputeDisconnectedNotice,
+  EnvironmentErrorNotice,
   KernelLaunchErrorBanner,
   isRuntimePeerDisconnectedErrorDetails,
+  shouldShowEnvironmentErrorNotice,
   shouldShowKernelLaunchErrorBanner,
   type ComputeDisconnectedNoticeProps,
+  type EnvironmentErrorNoticeProps,
   type KernelLaunchErrorBannerProps,
 } from "./KernelLaunchErrorBanner";
 export {

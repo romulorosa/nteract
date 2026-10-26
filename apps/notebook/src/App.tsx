@@ -63,6 +63,7 @@ import {
   EnvBuildDecisionDialog,
   ProjectTrustDialog,
   ComputeDisconnectedNotice,
+  EnvironmentErrorNotice,
   KernelLaunchErrorBanner,
   isRuntimePeerDisconnectedErrorDetails,
   NotebookBrandMark,
@@ -72,6 +73,7 @@ import {
   NotebookDocumentShell,
   NotebookNotice,
   PoolErrorBanner,
+  shouldShowEnvironmentErrorNotice,
   shouldShowKernelLaunchErrorBanner,
   TrustDialog,
   UntrustedBanner,
@@ -471,6 +473,7 @@ function AppContent() {
   // whenever the kernel transitions out of Error (so the next failure
   // shows the banner fresh) or a different details string arrives.
   const [dismissedLaunchError, setDismissedLaunchError] = useState<string | null>(null);
+  const [dismissedEnvErrorMessage, setDismissedEnvErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -2172,11 +2175,20 @@ function AppContent() {
           dismissedLaunchError !== errorDetails && (
             <KernelLaunchErrorBanner
               errorDetails={errorDetails as string}
+              envError={runtimeState.env.error}
               onRetry={() => {
                 setDismissedLaunchError(null);
                 tryStartKernel();
               }}
               onDismiss={() => setDismissedLaunchError(errorDetails)}
+            />
+          )}
+        {shouldShowEnvironmentErrorNotice({ lifecycle, envError: runtimeState.env.error }) &&
+          runtimeState.env.error &&
+          dismissedEnvErrorMessage !== runtimeState.env.error.message && (
+            <EnvironmentErrorNotice
+              envError={runtimeState.env.error}
+              onDismiss={() => setDismissedEnvErrorMessage(runtimeState.env.error?.message ?? null)}
             />
           )}
         {globalFind.isOpen && (

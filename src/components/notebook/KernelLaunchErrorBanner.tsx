@@ -1,6 +1,6 @@
 import { AlertCircle, Check, Copy, RotateCw, WifiOff } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { KERNEL_ERROR_REASON, type RuntimeLifecycle } from "runtimed";
+import { type EnvError, KERNEL_ERROR_REASON, type RuntimeLifecycle } from "runtimed";
 import {
   NotebookNotice,
   NotebookNoticeAction,
@@ -69,8 +69,32 @@ export interface KernelLaunchErrorBannerProps {
    * newlines so stack traces / subprocess errors stay readable.
    */
   errorDetails: string;
+  /**
+   * Structured environment failure (`env.error`), when the daemon has one,
+   * for example from an environment host. Shown as the banner body.
+   */
+  envError?: EnvError | null;
   onRetry: () => void;
   onDismiss: () => void;
+}
+
+/** Message and itemized lines of a structured environment failure. */
+function EnvErrorSummary({ error }: { error: EnvError }) {
+  return (
+    <div data-testid="env-error-summary">
+      <p>{error.message}</p>
+      {error.items.length > 0 ? (
+        <ul className="mt-1 list-disc pl-5">
+          {error.items.map((item, index) => (
+            <li key={`${item.label}-${index}`}>
+              <span className="font-medium">{item.label}</span>
+              {item.detail ? <span> — {item.detail}</span> : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
 }
 
 /**
@@ -87,6 +111,7 @@ export interface KernelLaunchErrorBannerProps {
  */
 export function KernelLaunchErrorBanner({
   errorDetails,
+  envError,
   onRetry,
   onDismiss,
 }: KernelLaunchErrorBannerProps) {
@@ -107,7 +132,7 @@ export function KernelLaunchErrorBanner({
     <NotebookNotice
       tone="error"
       icon={<AlertCircle />}
-      title="Kernel failed to start"
+      title={envError ? "Environment could not be prepared" : "Kernel failed to start"}
       onDismiss={onDismiss}
       details={
         hasDiagnosticDetails ? (
@@ -131,7 +156,42 @@ export function KernelLaunchErrorBanner({
         </>
       }
     >
-      {hasDiagnosticDetails ? null : "No diagnostic output was captured."}
+      {envError ? (
+        <EnvErrorSummary error={envError} />
+      ) : hasDiagnosticDetails ? null : (
+        "No diagnostic output was captured."
+      )}
+    </NotebookNotice>
+  );
+}
+
+/**
+ * Show the structured environment failure while the kernel is not in
+ * `Error` (for example a package change that the environment host refused).
+ * Launch failures are covered by `KernelLaunchErrorBanner`.
+ */
+export function shouldShowEnvironmentErrorNotice(params: {
+  lifecycle: RuntimeLifecycle;
+  envError: EnvError | null | undefined;
+}): boolean {
+  return params.lifecycle.lifecycle !== "Error" && Boolean(params.envError);
+}
+
+export interface EnvironmentErrorNoticeProps {
+  envError: EnvError;
+  onDismiss: () => void;
+}
+
+/** Notice for a structured environment failure outside a launch error. */
+export function EnvironmentErrorNotice({ envError, onDismiss }: EnvironmentErrorNoticeProps) {
+  return (
+    <NotebookNotice
+      tone="error"
+      icon={<AlertCircle />}
+      title="Environment change failed"
+      onDismiss={onDismiss}
+    >
+      <EnvErrorSummary error={envError} />
     </NotebookNotice>
   );
 }

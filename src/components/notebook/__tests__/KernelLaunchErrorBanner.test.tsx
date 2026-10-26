@@ -11,12 +11,14 @@
 
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { KERNEL_ERROR_REASON, type RuntimeLifecycle } from "runtimed";
+import { type EnvError, KERNEL_ERROR_REASON, type RuntimeLifecycle } from "runtimed";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   ComputeDisconnectedNotice,
+  EnvironmentErrorNotice,
   KernelLaunchErrorBanner,
   isRuntimePeerDisconnectedErrorDetails,
+  shouldShowEnvironmentErrorNotice,
   shouldShowKernelLaunchErrorBanner,
 } from "../KernelLaunchErrorBanner";
 
@@ -249,6 +251,62 @@ describe("shouldShowKernelLaunchErrorBanner", () => {
         errorDetails: "deno binary not on PATH",
         errorReason: null,
         runtime: "deno",
+      }),
+    ).toBe(false);
+  });
+});
+
+const HOST_ERROR: EnvError = {
+  kind: "policy_blocked",
+  message: "A package this notebook needs is blocked.",
+  items: [{ label: "pillow 8.4.0", detail: "blocked by policy" }],
+  host_id: "example-host",
+};
+
+describe("structured environment errors", () => {
+  it("shows env.error message and items in the launch banner", () => {
+    render(
+      <KernelLaunchErrorBanner
+        errorDetails="Example Host: A package this notebook needs is blocked."
+        envError={HOST_ERROR}
+        onRetry={() => {}}
+        onDismiss={() => {}}
+      />,
+    );
+    expect(screen.getByText("Environment could not be prepared")).toBeInTheDocument();
+    const summary = screen.getByTestId("env-error-summary");
+    expect(summary).toHaveTextContent("A package this notebook needs is blocked.");
+    expect(summary).toHaveTextContent("pillow 8.4.0");
+    expect(summary).toHaveTextContent("blocked by policy");
+  });
+
+  it("renders the standalone notice and dismisses it", async () => {
+    const user = userEvent.setup();
+    const onDismiss = vi.fn();
+    render(<EnvironmentErrorNotice envError={HOST_ERROR} onDismiss={onDismiss} />);
+    expect(screen.getByText("Environment change failed")).toBeInTheDocument();
+    expect(screen.getByTestId("env-error-summary")).toHaveTextContent("pillow 8.4.0");
+    await user.click(screen.getByRole("button", { name: /dismiss/i }));
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
+
+  it("shows the standalone notice only outside a launch error", () => {
+    expect(
+      shouldShowEnvironmentErrorNotice({
+        lifecycle: { lifecycle: "Running", activity: "Idle" } as RuntimeLifecycle,
+        envError: HOST_ERROR,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowEnvironmentErrorNotice({
+        lifecycle: { lifecycle: "Error" } as RuntimeLifecycle,
+        envError: HOST_ERROR,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowEnvironmentErrorNotice({
+        lifecycle: { lifecycle: "Running", activity: "Idle" } as RuntimeLifecycle,
+        envError: null,
       }),
     ).toBe(false);
   });
