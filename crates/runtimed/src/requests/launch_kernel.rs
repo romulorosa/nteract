@@ -27,11 +27,11 @@ fn overlay_env_vars(overlay: &Arc<ShellEnvOverlay>) -> std::collections::HashMap
 }
 use crate::notebook_sync_server::{
     acquire_prewarmed_env_with_capture, build_launched_config, captured_env_disk_state_for_builder,
-    captured_env_for_runtime, captured_env_source_override_for_builder,
-    check_and_broadcast_sync_state, check_inline_deps, clear_env_error, extract_pixi_toml_deps,
-    get_declared_inline_conda_channels, get_inline_conda_channels, get_inline_conda_deps,
-    get_inline_conda_python, get_inline_uv_deps, get_inline_uv_prerelease,
-    get_inline_uv_requires_python, promote_inline_deps_to_project,
+    captured_env_for_runtime, captured_env_for_runtime_for_builder,
+    captured_env_source_override_for_builder, check_and_broadcast_sync_state, check_inline_deps,
+    clear_env_error, extract_pixi_toml_deps, get_declared_inline_conda_channels,
+    get_inline_conda_channels, get_inline_conda_deps, get_inline_conda_python, get_inline_uv_deps,
+    get_inline_uv_prerelease, get_inline_uv_requires_python, promote_inline_deps_to_project,
     publish_environment_launch_error, publish_environment_prepare_failure, reset_starting_state,
     reset_starting_state_with_outcome, resolve_metadata_snapshot,
     send_runtime_agent_request_with_captured_env_repair, try_conda_pool_for_inline_deps,
@@ -85,6 +85,47 @@ async fn wait_for_joined_launch(
         }
         _ = tokio::time::sleep_until(deadline) => Err(()),
     }
+}
+
+#[tokio::test]
+async fn joined_host_sync_reports_cancellation_instead_of_relaunching() {
+    let tmp = tempfile::tempdir().unwrap();
+    let room = Arc::new(NotebookRoom::new_fresh(
+        uuid::Uuid::new_v4(),
+        None,
+        tmp.path(),
+        Arc::new(crate::blob_store::BlobStore::new(tmp.path().join("blobs"))),
+        false,
+    ));
+    *room.runtime_agent_launched_config.write().await =
+        Some(notebook_protocol::protocol::LaunchedEnvConfig {
+            launch_id: Some("original".into()),
+            ..Default::default()
+        });
+    room.state
+        .with_doc(|doc| {
+            doc.set_lifecycle(&RuntimeLifecycle::Running(
+                runtime_doc::KernelActivity::Idle,
+            ))
+        })
+        .unwrap();
+    let sync = room
+        .begin_host_environment_sync(Some("original"))
+        .await
+        .unwrap();
+    let ManualLaunchAdmission::InFlight {
+        generation,
+        cancel_rx,
+    } = room.try_begin_manual_launch()
+    else {
+        panic!("launch must join the pending host sync")
+    };
+    crate::requests::shutdown_kernel::handle(&room).await;
+    drop(sync);
+    assert_eq!(
+        wait_for_joined_launch(&room, generation, cancel_rx).await,
+        Ok(KernelLaunchCompletion::Cancelled),
+    );
 }
 
 fn commit_apply_delivery(
@@ -1690,9 +1731,10 @@ async fn handle_attempt(
             captured_env_for_runtime(metadata_snapshot.as_ref(), CapturedEnvRuntime::Uv)
                 .filter(|c| captured_env_disk_state_for_builder(c, None).is_captured_route())
         }
-        "conda:prewarmed" => captured_env_for_runtime(
+        "conda:prewarmed" => captured_env_for_runtime_for_builder(
             metadata_snapshot.as_ref(),
             CapturedEnvRuntime::Conda,
+            conda_builder_tag.as_deref(),
         )
         .filter(|c| {
             captured_env_disk_state_for_builder(c, conda_builder_tag.as_deref()).is_captured_route()

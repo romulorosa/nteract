@@ -1234,7 +1234,7 @@ pub(crate) const AUTO_LAUNCH_FAILURE_COOLDOWN: std::time::Duration =
 /// `.await`.
 #[derive(Default)]
 pub(crate) struct KernelLaunchGate {
-    state: std::sync::Mutex<KernelLaunchGateState>,
+    state: Arc<std::sync::Mutex<KernelLaunchGateState>>,
 }
 
 #[derive(Default)]
@@ -1257,6 +1257,55 @@ impl KernelLaunchGate {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Holds lifecycle admission until a host has finished mutating the prefix.
+/// Unlike a launch attempt, dropping this token never tears down the kernel.
+pub(crate) struct HostEnvironmentSync {
+    gate: Arc<std::sync::Mutex<KernelLaunchGateState>>,
+    generation: u64,
+    pub(crate) launch_id: String,
+    pub(crate) cancel_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl HostEnvironmentSync {
+    pub(crate) fn commit<R>(&self, commit: impl FnOnce() -> R) -> Option<R> {
+        let state = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.in_flight_generation != Some(self.generation)
+            || state.cancelled_generations.contains(&self.generation)
+        {
+            return None;
+        }
+        Some(commit())
+    }
+}
+
+impl Drop for HostEnvironmentSync {
+    fn drop(&mut self) {
+        let mut state = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.in_flight_generation == Some(self.generation) {
+            if let Some(cancel) = state.in_flight_cancel_tx.take() {
+                cancel.send_replace(true);
+            }
+            state.in_flight_generation = None;
+            state.in_flight_abort_handle = None;
+        }
+        let completion = if state.cancelled_generations.remove(&self.generation) {
+            KernelLaunchCompletion::Cancelled
+        } else {
+            KernelLaunchCompletion::Released
+        };
+        state.completed_outcomes.insert(self.generation, completion);
+        if self.generation > 1024 {
+            state.completed_outcomes.remove(&(self.generation - 1024));
+        }
     }
 }
 
@@ -1822,6 +1871,46 @@ pub struct NotebookRoom {
 }
 
 impl NotebookRoom {
+    pub(crate) async fn begin_host_environment_sync(
+        &self,
+        launch_id: Option<&str>,
+    ) -> Result<HostEnvironmentSync, &'static str> {
+        let config = self.runtime_agent_launched_config.read().await;
+        let mut state = self.kernel_launch_gate.lock_state();
+        if state.in_flight_generation.is_some() {
+            return Err("Kernel lifecycle change in progress; retry after it completes");
+        }
+        let launch_id = launch_id.ok_or("No kernel launch identity available")?;
+        if config
+            .as_ref()
+            .and_then(|config| config.launch_id.as_deref())
+            != Some(launch_id)
+            || !self
+                .state
+                .read(|doc| {
+                    matches!(
+                        doc.read_state().kernel.lifecycle,
+                        runtime_doc::RuntimeLifecycle::Running(_)
+                    )
+                })
+                .unwrap_or(false)
+        {
+            return Err("Kernel changed before environment sync could start");
+        }
+        state.admitted_count = state.admitted_count.saturating_add(1);
+        let generation = state.admitted_count;
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        state.in_flight_generation = Some(generation);
+        state.in_flight_cancel_tx = Some(cancel_tx);
+        state.in_flight_abort_handle = None;
+        Ok(HostEnvironmentSync {
+            gate: self.kernel_launch_gate.state.clone(),
+            generation,
+            launch_id: launch_id.to_string(),
+            cancel_rx,
+        })
+    }
+
     /// Serialize room-context changes with project prompt admission/publication.
     pub(crate) async fn set_working_dir(&self, path: Option<PathBuf>) {
         let mut working_dir = self.identity.working_dir.write().await;

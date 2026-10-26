@@ -19,47 +19,68 @@ pub(crate) fn parse_specs(packages: &[String]) -> Result<Vec<MatchSpec>> {
         .map(|package| crate::channels::parse_match_spec(package))
         .collect::<Result<Vec<_>, _>>()?;
     for spec in &mut specs {
-        // Notebook metadata accepts bare pins such as 3.14t. Conda records
-        // the version as 3.14.x and the free-threaded ABI in the build, so
-        // translate that shorthand before solving. Reject operator expressions
-        // with this suffix rather than interpreting them as ordinary versions.
-        if spec
-            .name
-            .as_exact()
-            .is_some_and(|name| name.as_normalized() == "python")
-            && spec.build.is_none()
-        {
-            if let Some(version) = &spec.version {
-                let version = version.to_string();
-                if let Some(pin) = version
-                    .strip_suffix("t.*")
-                    .or_else(|| version.strip_suffix('t'))
+        normalize_python_spec(spec)?;
+    }
+    Ok(specs)
+}
+
+/// Parse a version-only declaration without allowing it to choose a package or source.
+pub fn python_constraint_spec(constraint: &str) -> Result<MatchSpec> {
+    let normalized = crate::conda::normalize_bare_versions(constraint);
+    let mut spec = MatchSpec {
+        name: "python".parse()?,
+        version: Some(VersionSpec::from_str(
+            normalized.as_deref().unwrap_or(constraint),
+            ParseStrictness::Strict,
+        )?),
+        ..Default::default()
+    };
+    normalize_python_spec(&mut spec)?;
+    Ok(spec)
+}
+
+/// Normalize the Python shorthand identically for built-in and external builders.
+pub fn normalize_python_spec(spec: &mut MatchSpec) -> Result<()> {
+    // Notebook metadata accepts bare pins such as 3.14t. Conda records
+    // the version as 3.14.x and the free-threaded ABI in the build, so
+    // translate that shorthand before solving. Reject operator expressions
+    // with this suffix rather than interpreting them as ordinary versions.
+    if spec
+        .name
+        .as_exact()
+        .is_some_and(|name| name.as_normalized() == "python")
+        && spec.build.is_none()
+    {
+        if let Some(version) = &spec.version {
+            let version = version.to_string();
+            if let Some(pin) = version
+                .strip_suffix("t.*")
+                .or_else(|| version.strip_suffix('t'))
+            {
+                let parts = pin.split('.').collect::<Vec<_>>();
+                if parts.len() >= 2
+                    && parts
+                        .iter()
+                        .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
                 {
-                    let parts = pin.split('.').collect::<Vec<_>>();
-                    if parts.len() >= 2
-                        && parts.iter().all(|part| {
-                            !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit())
-                        })
-                    {
-                        spec.version = Some(VersionSpec::from_str(
-                            &format!("{pin}.*"),
-                            ParseStrictness::Strict,
-                        )?);
-                        spec.build = Some(format!("*_cp{}{}t", parts[0], parts[1]).parse()?);
-                    }
+                    spec.version = Some(VersionSpec::from_str(
+                        &format!("{pin}.*"),
+                        ParseStrictness::Strict,
+                    )?);
+                    spec.build = Some(format!("*_cp{}{}t", parts[0], parts[1]).parse()?);
                 }
-                if spec.version.as_ref().is_some_and(|version| {
-                    version
-                        .to_string()
-                        .split([',', '|', '(', ')'])
-                        .any(|term| term.trim().trim_end_matches(".*").ends_with('t'))
-                }) {
-                    bail!("Unsupported free-threaded Python version expression {version:?}; use a bare pin such as python=3.14t or a normal version with python-freethreading");
-                }
+            }
+            if spec.version.as_ref().is_some_and(|version| {
+                version
+                    .to_string()
+                    .split([',', '|', '(', ')'])
+                    .any(|term| term.trim().trim_end_matches(".*").ends_with('t'))
+            }) {
+                bail!("Unsupported free-threaded Python version expression {version:?}; use a bare pin such as python=3.14t or a normal version with python-freethreading");
             }
         }
     }
-    Ok(specs)
+    Ok(())
 }
 
 /// Parse requested packages, adding a Python default only when none was given.
@@ -104,6 +125,33 @@ mod tests {
     use super::*;
     use rattler_conda_types::{PackageRecord, RepoDataRecord};
     use rattler_solve::{resolvo, SolverImpl, SolverTask};
+
+    #[test]
+    fn version_declarations_cannot_select_packages_or_sources() {
+        for input in [
+            "-lsp-server",
+            "[channel=https://evil.invalid]",
+            "::numpy",
+            "3.12[channel=evil]",
+            "3.12 # ignored",
+        ] {
+            assert!(python_constraint_spec(input).is_err(), "accepted {input:?}");
+        }
+        for input in ["3.12", "3.12.*", ">=3.11,<3.13", "3.10|3.11", "3.14t"] {
+            let spec = python_constraint_spec(input).unwrap();
+            assert_eq!(spec.name.as_exact().unwrap().as_normalized(), "python");
+            assert!(spec.channel.is_none());
+            assert!(spec.url.is_none());
+        }
+    }
+
+    #[test]
+    fn dependency_and_version_field_share_free_threaded_normalization() {
+        let declared = python_constraint_spec("3.14t").unwrap();
+        let dependency = parse_specs(&["python=3.14t".into()]).unwrap();
+        assert_eq!(declared, dependency[0]);
+        assert_eq!(declared.build.unwrap().to_string(), "*_cp314t");
+    }
 
     #[test]
     fn operator_free_threading_expressions_fail_instead_of_selecting_gil() {

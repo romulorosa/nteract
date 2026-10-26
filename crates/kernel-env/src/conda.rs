@@ -1266,7 +1266,7 @@ fn strip_free_threading_selector(constraint: &str) -> Option<String> {
 /// - `"3.12"` → `Some("3.12.*")`
 /// - `"3.10|3.11"` → `Some("3.10.*|3.11.*")`
 /// - `">=3.9,<4"` → `None` (no bare versions)
-fn normalize_bare_versions(constraint: &str) -> Option<String> {
+pub(crate) fn normalize_bare_versions(constraint: &str) -> Option<String> {
     if constraint.is_empty() {
         return None;
     }

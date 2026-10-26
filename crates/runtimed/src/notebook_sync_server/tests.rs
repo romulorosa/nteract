@@ -10388,6 +10388,381 @@ fn captured_env_for_runtime_includes_conda_resolver_fields() {
     }
 }
 
+#[tokio::test]
+async fn host_captured_channels_keep_identity_through_lookup_and_eviction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uv_cache = tmp.path().join("uv");
+    let conda_cache = tmp.path().join("conda");
+    let tag = Some("test-host/test-builder");
+    let mut snapshot = NotebookMetadataSnapshot::default();
+    snapshot.runt.env_id = Some("captured-host".into());
+    snapshot.runt.conda = Some(notebook_doc::metadata::CondaInlineMetadata {
+        dependencies: vec!["numpy".into()],
+        channels: vec![],
+        python: None,
+    });
+    let captured =
+        captured_env_for_runtime_for_builder(Some(&snapshot), CapturedEnvRuntime::Conda, tag)
+            .unwrap();
+    let disk = captured_env_disk_state_in_for_builder(&captured, &uv_cache, &conda_cache, tag);
+    let prefix = disk.env_path().to_path_buf();
+    let python = crate::project_file::conda_python_path(&prefix);
+    std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+    std::fs::write(&python, "stub").unwrap();
+    assert!(
+        matches!(
+            captured_env_disk_state_in_for_builder(&captured, &uv_cache, &conda_cache, tag,),
+            CapturedEnvDiskState::Partial { .. }
+        ),
+        "Python alone is not a completed host build"
+    );
+    std::fs::write(
+        prefix.join(crate::conda_env_builder::HOST_ENV_COMPLETE_MARKER),
+        "",
+    )
+    .unwrap();
+    assert!(matches!(
+        captured_env_disk_state_in_for_builder(&captured, &uv_cache, &conda_cache, tag,),
+        CapturedEnvDiskState::Usable { .. }
+    ));
+    assert!(resolve_captured_env_override_in_for_builder(
+        Some(&snapshot),
+        &uv_cache,
+        &conda_cache,
+        tag,
+    )
+    .0
+    .is_some());
+    assert!(should_preserve_env_on_eviction_for_builder(
+        true,
+        &prefix,
+        Some(&snapshot),
+        &uv_cache,
+        &conda_cache,
+        tag,
+    ));
+
+    let builtin_empty =
+        captured_env_for_runtime(Some(&snapshot), CapturedEnvRuntime::Conda).unwrap();
+    snapshot.runt.conda.as_mut().unwrap().channels = vec!["conda-forge".into()];
+    let explicit =
+        captured_env_for_runtime_for_builder(Some(&snapshot), CapturedEnvRuntime::Conda, tag)
+            .unwrap();
+    let explicit_prefix =
+        captured_env_disk_state_in_for_builder(&explicit, &uv_cache, &conda_cache, tag)
+            .env_path()
+            .to_path_buf();
+    assert_ne!(prefix, explicit_prefix);
+    assert!(resolve_captured_env_override_in_for_builder(
+        Some(&snapshot),
+        &uv_cache,
+        &conda_cache,
+        tag,
+    )
+    .0
+    .is_none());
+    assert!(!should_preserve_env_on_eviction_for_builder(
+        true,
+        &prefix,
+        Some(&snapshot),
+        &uv_cache,
+        &conda_cache,
+        tag,
+    ));
+    let builtin_explicit =
+        captured_env_for_runtime(Some(&snapshot), CapturedEnvRuntime::Conda).unwrap();
+    assert_eq!(
+        captured_env_disk_state_in(&builtin_empty, &uv_cache, &conda_cache),
+        captured_env_disk_state_in(&builtin_explicit, &uv_cache, &conda_cache),
+    );
+
+    // Eviction after hot sync must rename using the same declared-channel identity.
+    snapshot.runt.conda.as_mut().unwrap().channels.clear();
+    snapshot
+        .runt
+        .conda
+        .as_mut()
+        .unwrap()
+        .dependencies
+        .push("scipy".into());
+    let updated =
+        captured_env_for_runtime_for_builder(Some(&snapshot), CapturedEnvRuntime::Conda, tag)
+            .unwrap();
+    let expected = captured_env_disk_state_in_for_builder(&updated, &uv_cache, &conda_cache, tag)
+        .env_path()
+        .to_path_buf();
+    let renamed = rename_env_dir_to_unified_hash_for_builder(
+        &prefix,
+        Some(&snapshot),
+        CapturedEnvRuntime::Conda,
+        &uv_cache,
+        &conda_cache,
+        tag,
+    )
+    .await;
+    assert_eq!(renamed, expected);
+    assert!(should_preserve_env_on_eviction_for_builder(
+        true,
+        &renamed,
+        Some(&snapshot),
+        &uv_cache,
+        &conda_cache,
+        tag,
+    ));
+}
+
+async fn host_sync_test_setup() -> (
+    tempfile::TempDir,
+    Arc<NotebookRoom>,
+    crate::environment_host::EnvironmentHostHandle,
+    tokio::io::DuplexStream,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    use runtimed_client::environment_host::{DaemonToHost, EnvironmentHostBuilder};
+    let (tmp, room) = gate_test_room();
+    let prefix = tmp.path().join("prefix");
+    std::fs::create_dir_all(prefix.join("conda-meta")).unwrap();
+    let python = crate::project_file::conda_python_path(&prefix);
+    std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+    std::fs::write(&python, "stub").unwrap();
+    std::fs::write(prefix.join("conda-meta/python-3.12.1-0.json"), serde_json::to_vec(
+        &serde_json::json!({
+            "name": "python", "version": "3.12.1", "build": "0", "build_number": 0,
+            "subdir": "linux-64", "depends": [], "channel": "https://conda.anaconda.org/conda-forge",
+            "url": "https://conda.anaconda.org/conda-forge/linux-64/python-3.12.1-0.conda",
+            "fn": "python-3.12.1-0.conda", "files": []
+        })
+    ).unwrap()).unwrap();
+    let mut snapshot = NotebookMetadataSnapshot::default();
+    snapshot.runt.conda = Some(notebook_doc::metadata::CondaInlineMetadata {
+        dependencies: vec!["numpy".into(), "scipy".into()],
+        channels: vec![],
+        python: None,
+    });
+    room.doc
+        .write()
+        .await
+        .set_metadata_snapshot(&snapshot)
+        .unwrap();
+    *room.runtime_agent_launched_config.write().await = Some(LaunchedEnvConfig {
+        launch_id: Some("original-kernel".into()),
+        conda_deps: Some(vec!["numpy".into()]),
+        conda_channels: Some(vec!["conda-forge".into()]),
+        venv_path: Some(prefix),
+        python_path: Some(python),
+        ..Default::default()
+    });
+    room.state
+        .with_doc(|doc| {
+            doc.set_lifecycle(&RuntimeLifecycle::Running(KernelActivity::Idle))?;
+            doc.set_kernel_info("python", "python", "conda:inline")
+        })
+        .unwrap();
+    let registry = Arc::new(crate::environment_host::EnvironmentHostRegistry::default());
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let connection = tokio::spawn(crate::environment_host::serve_connection(
+        registry.clone(),
+        "test-host".into(),
+        EnvironmentHostBuilder {
+            id: "test-builder".into(),
+            version: None,
+        },
+        server,
+    ));
+    let first: DaemonToHost = connection::recv_json_frame(&mut client)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first, DaemonToHost::Registered { .. }));
+    let host = registry.current().unwrap().for_notebook(room.id);
+    (tmp, room, host, client, connection)
+}
+
+#[tokio::test]
+async fn host_sync_adoption_records_declared_channels() {
+    use runtimed_client::environment_host::{DaemonToHost, HostToDaemon};
+    let (_tmp, room, host, mut client, connection) = host_sync_test_setup().await;
+    let sync = tokio::spawn({
+        let room = room.clone();
+        async move { handle_sync_environment_with_host(&room, Some(host)).await }
+    });
+    let request: DaemonToHost = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        connection::recv_json_frame(&mut client),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let DaemonToHost::Request { id, request } = request else {
+        panic!("expected install")
+    };
+    assert!(request.specs.contains(&"numpy".into()));
+    assert!(request.specs.contains(&"scipy".into()));
+    connection::send_json_frame(
+        &mut client,
+        &HostToDaemon::Response {
+            id,
+            ok: true,
+            error: None,
+            channels_used: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        sync.await.unwrap(),
+        NotebookResponse::SyncEnvironmentComplete { .. }
+    ));
+    let launched = room
+        .runtime_agent_launched_config
+        .read()
+        .await
+        .clone()
+        .unwrap();
+    assert_eq!(
+        launched.conda_environment_host.as_deref(),
+        Some("test-host/test-builder")
+    );
+    assert_eq!(launched.conda_channels, Some(vec![]));
+    let snapshot = room.doc.read().await.get_metadata_snapshot().unwrap();
+    assert!(compute_env_sync_diff(&launched, &snapshot).is_none());
+    drop(client);
+    connection.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn host_sync_shutdown_blocks_relaunch_until_late_reply_and_fences_state() {
+    use runtimed_client::environment_host::{CondaHostError, DaemonToHost, HostToDaemon};
+    for ok in [true, false] {
+        let (_tmp, room, host, mut client, connection) = host_sync_test_setup().await;
+        let sync = tokio::spawn({
+            let room = room.clone();
+            async move {
+                let _lease = room.local_environment_selection.begin_sync().unwrap();
+                handle_sync_environment_with_host(&room, Some(host)).await
+            }
+        });
+        let request: DaemonToHost = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connection::recv_json_frame(&mut client),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let DaemonToHost::Request { id, .. } = request else {
+            panic!("expected install")
+        };
+        assert!(matches!(
+            room.try_begin_manual_launch(),
+            ManualLaunchAdmission::InFlight { .. }
+        ));
+        assert!(matches!(
+            room.try_begin_auto_launch(),
+            AutoLaunchAdmission::InFlight { .. }
+        ));
+        crate::requests::shutdown_kernel::handle(&room).await;
+        assert!(matches!(
+            room.try_begin_manual_launch(),
+            ManualLaunchAdmission::InFlight { .. }
+        ));
+
+        // Losing the requesting peer must not release the prefix-mutation fence.
+        sync.abort();
+        let _ = sync.await;
+        assert!(room.local_environment_selection.begin_sync().is_err());
+        let before = room.state.read(|doc| doc.read_state()).unwrap();
+        connection::send_json_frame(
+            &mut client,
+            &HostToDaemon::Progress {
+                id: id.clone(),
+                phase: serde_json::json!({"phase":"installing", "total": 1}),
+            },
+        )
+        .await
+        .unwrap();
+        connection::send_json_frame(
+            &mut client,
+            &HostToDaemon::Response {
+                id: id.clone(),
+                ok,
+                error: (!ok).then(|| CondaHostError::new("solve_failed", "late failure")),
+                channels_used: None,
+            },
+        )
+        .await
+        .unwrap();
+        let launch = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match room.try_begin_manual_launch() {
+                    ManualLaunchAdmission::Admitted(launch) => break launch,
+                    ManualLaunchAdmission::InFlight { .. } => tokio::task::yield_now().await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            room.launch_completion(1),
+            Some(KernelLaunchCompletion::Cancelled)
+        );
+        assert_eq!(room.state.read(|doc| doc.read_state()).unwrap(), before);
+        assert_eq!(
+            room.runtime_agent_launched_config
+                .read()
+                .await
+                .as_ref()
+                .unwrap()
+                .conda_deps,
+            Some(vec!["numpy".into()])
+        );
+        *room.runtime_agent_launched_config.write().await = Some(LaunchedEnvConfig {
+            launch_id: Some("replacement-kernel".into()),
+            ..Default::default()
+        });
+        room.state
+            .with_doc(|doc| doc.set_lifecycle(&RuntimeLifecycle::Running(KernelActivity::Idle)))
+            .unwrap();
+        launch.release_without_cooldown();
+        let replaced = room.state.read(|doc| doc.read_state()).unwrap();
+        // A duplicate late host reply/progress must not affect the replacement.
+        connection::send_json_frame(
+            &mut client,
+            &HostToDaemon::Progress {
+                id: id.clone(),
+                phase: serde_json::json!({"phase":"error", "message":"late"}),
+            },
+        )
+        .await
+        .unwrap();
+        connection::send_json_frame(
+            &mut client,
+            &HostToDaemon::Response {
+                id,
+                ok: false,
+                error: Some(CondaHostError::new("internal", "late")),
+                channels_used: None,
+            },
+        )
+        .await
+        .unwrap();
+        connection::send_json_frame(&mut client, &HostToDaemon::Close)
+            .await
+            .unwrap();
+        connection.await.unwrap().unwrap();
+        assert_eq!(room.state.read(|doc| doc.read_state()).unwrap(), replaced);
+        assert!(room
+            .runtime_agent_launched_config
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .conda_deps
+            .is_none());
+    }
+}
+
 #[test]
 fn captured_env_hash_differs_when_uv_prerelease_changes() {
     // P2 invariant: two captures with identical deps + env_id but a

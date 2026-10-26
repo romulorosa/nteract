@@ -7339,6 +7339,7 @@ impl Daemon {
     async fn create_conda_env(self: &Arc<Self>) {
         let temp_id = format!("{}{}", crate::POOL_PREFIX_CONDA, uuid::Uuid::new_v4());
         let env_path = self.config.cache_dir.join(&temp_id);
+        let mut guard = WarmingGuard::new(self.clone(), env_path.clone(), PoolKind::Conda);
 
         let conda_install_packages = {
             let settings = self.settings.read().await;
@@ -7349,11 +7350,25 @@ impl Daemon {
             )
         };
 
-        self.conda_pool
-            .lock()
-            .await
-            .register_warming_path(env_path.clone());
-        let mut guard = WarmingGuard::new(self.clone(), env_path.clone(), PoolKind::Conda);
+        // Every producer reserves a slot before reaching this admission point.
+        // Re-check here, not only when maintenance snapshots its batch deficit.
+        let admitted = {
+            let mut pool = self.conda_pool.lock().await;
+            if self.environment_host.conda_pool_blocked() {
+                pool.set_target(0);
+                pool.warming = pool.warming.saturating_sub(1);
+                guard.commit();
+                false
+            } else {
+                pool.register_warming_path(env_path.clone());
+                true
+            }
+        };
+        if !admitted {
+            self.pool_ready_conda.notify_waiters();
+            self.update_pool_doc().await;
+            return;
+        }
 
         info!("[runtimed] Creating Conda environment at {:?}", env_path);
 
@@ -10850,6 +10865,88 @@ mod tests {
             .unwrap();
             assert!(pool.lock().await.warming_paths.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn test_conda_warming_rechecks_host_after_batch_reservation() {
+        use runtimed_client::environment_host::{DaemonToHost, HostToDaemon};
+
+        let temp_dir = TempDir::new().unwrap();
+        let daemon = Daemon::new_for_test(lease_test_config(&temp_dir)).unwrap();
+        let first = temp_dir.path().join("runtimed-conda-already-started");
+        {
+            let mut pool = daemon.conda_pool.lock().await;
+            pool.set_target(3);
+            pool.mark_warming(3);
+            pool.register_warming_path(first.clone());
+        }
+        let (mut host, server) = tokio::io::duplex(1024);
+        let connection = tokio::spawn(crate::environment_host::serve_connection(
+            daemon.environment_host.clone(),
+            "test-host".into(),
+            connection::EnvironmentHostBuilder {
+                id: "test-builder".into(),
+                version: None,
+            },
+            server,
+        ));
+        assert!(matches!(
+            connection::recv_json_frame::<_, DaemonToHost>(&mut host)
+                .await
+                .unwrap(),
+            Some(DaemonToHost::Registered { .. })
+        ));
+
+        // The remaining maintenance batch must release only its unstarted
+        // reservations, without launching a child or treating the hold as failure.
+        for remaining in [2, 1] {
+            daemon.create_conda_env().await;
+            let pool = daemon.conda_pool.lock().await;
+            assert_eq!(pool.warming, remaining);
+            assert_eq!(pool.target(), 0);
+            assert_eq!(pool.failure_state.consecutive_failures, 0);
+            assert_eq!(pool.warming_paths.len(), 1);
+            assert!(pool.warming_paths.contains(&first));
+        }
+        // Detached replenishment can have observed a stale target as well.
+        daemon.conda_pool.lock().await.set_target(2);
+        daemon.replenish_env(PoolKind::Conda).await;
+        {
+            let pool = daemon.conda_pool.lock().await;
+            assert_eq!(pool.warming, 1);
+            assert_eq!(pool.target(), 0);
+            assert_eq!(pool.failure_state.consecutive_failures, 0);
+            assert_eq!(pool.warming_paths.len(), 1);
+        }
+
+        connection::send_json_frame(&mut host, &HostToDaemon::Close)
+            .await
+            .unwrap();
+        connection.await.unwrap().unwrap();
+        assert!(!daemon.environment_host.conda_pool_blocked());
+        let mut pool = daemon.conda_pool.lock().await;
+        pool.set_target(3);
+        assert_eq!(
+            pool.deficit(),
+            2,
+            "skipped jobs must not leave reservations"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_conda_warming_during_grace_releases_reservation_without_failure() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut config = lease_test_config(&temp_dir);
+        config.environment_host_grace = Some(std::time::Duration::from_secs(30));
+        let daemon = Daemon::new_for_test(config).unwrap();
+        daemon.conda_pool.lock().await.mark_warming(1);
+
+        daemon.create_conda_env().await;
+
+        let pool = daemon.conda_pool.lock().await;
+        assert_eq!(pool.stats(), (0, 0));
+        assert!(pool.warming_paths.is_empty());
+        assert_eq!(pool.failure_state.consecutive_failures, 0);
     }
 
     #[test]

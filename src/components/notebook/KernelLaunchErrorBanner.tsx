@@ -177,6 +177,28 @@ export function shouldShowEnvironmentErrorNotice(params: {
   return params.lifecycle.lifecycle !== "Error" && Boolean(params.envError);
 }
 
+/** Dismiss only the current error, not later failures with the same message. */
+export function useEnvironmentErrorDismissal(error: EnvError | null | undefined) {
+  const errorKey = error
+    ? JSON.stringify([
+        error.kind,
+        error.message,
+        error.host_id ?? null,
+        error.items.map(({ label, detail }) => [label, detail ?? null]),
+      ])
+    : null;
+  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDismissedKey(null);
+  }, [errorKey]);
+
+  return {
+    isDismissed: errorKey !== null && dismissedKey === errorKey,
+    dismiss: () => setDismissedKey(errorKey),
+  };
+}
+
 export interface EnvironmentErrorNoticeProps {
   envError: EnvError;
   onDismiss: () => void;

@@ -37,6 +37,9 @@ use tracing::{info, warn};
 /// How long the daemon waits for one create/install.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+/// A stalled host must not hold up connection cleanup or lease checks.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How often the connection loop checks the lease.
 const LEASE_CHECK: Duration = Duration::from_secs(5);
 
@@ -316,7 +319,7 @@ where
         None
     };
     if let Some(reason) = invalid {
-        connection::send_json_frame(
+        send_host_frame(
             &mut writer,
             &DaemonToHost::Rejected {
                 reason: reason.into(),
@@ -333,7 +336,7 @@ where
         Ok(owner) => owner,
         Err(holder) => {
             info!("[env-host] rejected {host_id}: {holder} already registered");
-            connection::send_json_frame(
+            send_host_frame(
                 &mut writer,
                 &DaemonToHost::Rejected {
                     reason: "another environment host is registered".into(),
@@ -349,7 +352,7 @@ where
         builder.id,
         builder.version.as_deref().unwrap_or("-")
     );
-    if let Err(error) = connection::send_json_frame(
+    if let Err(error) = send_host_frame(
         &mut writer,
         &DaemonToHost::Registered {
             protocol: ENVIRONMENT_HOST_PROTOCOL,
@@ -357,7 +360,11 @@ where
     )
     .await
     {
+        outgoing_rx.close();
         registry.unregister(owner);
+        if let Ok(mut map) = pending.lock() {
+            map.clear();
+        }
         return Err(error);
     }
 
@@ -387,7 +394,7 @@ where
         tokio::select! {
             message = outgoing_rx.recv() => {
                 let Some(message) = message else { break Ok(()); };
-                if let Err(error) = connection::send_json_frame(&mut writer, &message).await {
+                if let Err(error) = send_host_frame(&mut writer, &message).await {
                     break Err(error);
                 }
             }
@@ -434,14 +441,26 @@ where
         }
     };
 
+    outgoing_rx.close();
     registry.unregister(owner);
     // Dropping the reply senders fails every waiting request as disconnected.
     if let Ok(mut map) = pending.lock() {
         map.clear();
     }
     reader_task.abort();
+    let _ = reader_task.await;
     info!("[env-host] {host_id} unregistered");
     result
+}
+
+/// An error is terminal: a timed-out write may have sent only part of a frame.
+async fn send_host_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    message: &DaemonToHost,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, connection::send_json_frame(writer, message))
+        .await
+        .map_err(|_| anyhow::anyhow!("environment host write timed out"))?
 }
 
 /// Why a host-backed environment operation failed.
@@ -926,6 +945,98 @@ mod tests {
         assert_eq!(error.to_env_error().kind, HOST_UNAVAILABLE_KIND);
         assert!(registry.current().is_none());
         assert!(registry.info().active_host_id.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_timeout_closes_partial_frame_and_fails_all_pending_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let registry = Arc::new(EnvironmentHostRegistry::default());
+        let (mut client, server) = tokio::io::duplex(64);
+        let task = tokio::spawn(serve_connection(
+            registry.clone(),
+            "stalled-host".into(),
+            builder("fake-builder"),
+            server,
+        ));
+        assert!(matches!(
+            recv(&mut client).await,
+            DaemonToHost::Registered { .. }
+        ));
+        let handle = registry.current().unwrap();
+        let mut request = request(std::path::Path::new("/cache/env"));
+        request.specs = vec!["x".repeat(8192)];
+        let requests: Vec<_> = (0..2)
+            .map(|_| {
+                let handle = handle.clone();
+                let request = request.clone();
+                tokio::spawn(async move { handle.run(request, Arc::new(NoProgress)).await })
+            })
+            .collect();
+
+        // Read only the length: the body cannot fit, so the write stays pending
+        // even though Close can arrive on the independently drained read side.
+        assert!(client.read_u32().await.unwrap() > 64);
+        connection::send_json_frame(&mut client, &HostToDaemon::Close)
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(WRITE_TIMEOUT * 2, task)
+            .await
+            .expect("stalled writes must not outlive the write deadline")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("write timed out"));
+        for request in requests {
+            assert!(matches!(
+                request.await.unwrap().unwrap_err().kind,
+                EnvironmentHostErrorKind::Disconnected
+            ));
+        }
+        assert!(registry.current().is_none());
+        assert!(handle.pending.lock().unwrap().is_empty());
+        assert!(handle.outgoing.is_closed());
+        let mut partial_body = Vec::new();
+        tokio::time::timeout(WRITE_TIMEOUT, client.read_to_end(&mut partial_body))
+            .await
+            .expect("both server halves must close, including the reader task")
+            .unwrap();
+        assert!(client.write_all(b"late frame").await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn registration_write_timeout_releases_the_slot_and_pending_requests() {
+        let registry = Arc::new(EnvironmentHostRegistry::default());
+        let (_client, server) = tokio::io::duplex(1);
+        let task = tokio::spawn(serve_connection(
+            registry.clone(),
+            "stalled-host".into(),
+            builder("fake-builder"),
+            server,
+        ));
+        tokio::task::yield_now().await;
+        let handle = registry.current().unwrap();
+        let run = {
+            let handle = handle.clone();
+            tokio::spawn(async move {
+                handle
+                    .run(
+                        request(std::path::Path::new("/cache/env")),
+                        Arc::new(NoProgress),
+                    )
+                    .await
+            })
+        };
+        assert!(tokio::time::timeout(WRITE_TIMEOUT * 2, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        assert!(matches!(
+            run.await.unwrap().unwrap_err().kind,
+            EnvironmentHostErrorKind::Disconnected
+        ));
+        assert!(registry.current().is_none());
+        assert!(handle.pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

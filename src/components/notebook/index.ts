@@ -153,6 +153,7 @@ export {
   isRuntimePeerDisconnectedErrorDetails,
   shouldShowEnvironmentErrorNotice,
   shouldShowKernelLaunchErrorBanner,
+  useEnvironmentErrorDismissal,
   type ComputeDisconnectedNoticeProps,
   type EnvironmentErrorNoticeProps,
   type KernelLaunchErrorBannerProps,

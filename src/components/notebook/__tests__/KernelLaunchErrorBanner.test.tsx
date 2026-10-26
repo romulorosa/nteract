@@ -9,7 +9,7 @@
  *   lifecycle, details presence).
  */
 
-import { render, screen } from "@testing-library/react";
+import { act, render, renderHook, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { type EnvError, KERNEL_ERROR_REASON, type RuntimeLifecycle } from "runtimed";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -20,6 +20,7 @@ import {
   isRuntimePeerDisconnectedErrorDetails,
   shouldShowEnvironmentErrorNotice,
   shouldShowKernelLaunchErrorBanner,
+  useEnvironmentErrorDismissal,
 } from "../KernelLaunchErrorBanner";
 
 const STDERR_TAIL = [
@@ -262,6 +263,56 @@ const HOST_ERROR: EnvError = {
   items: [{ label: "pillow 8.4.0", detail: "blocked by policy" }],
   host_id: "example-host",
 };
+
+describe("environment error dismissal", () => {
+  it.each([null, undefined])("shows a recurring error after it clears to %s", (cleared) => {
+    const { result, rerender } = renderHook(
+      ({ error }: { error: EnvError | null | undefined }) => useEnvironmentErrorDismissal(error),
+      { initialProps: { error: HOST_ERROR } },
+    );
+    expect(result.current.isDismissed).toBe(false);
+
+    act(() => result.current.dismiss());
+    expect(result.current.isDismissed).toBe(true);
+
+    rerender({ error: cleared });
+    expect(result.current.isDismissed).toBe(false);
+    rerender({ error: HOST_ERROR });
+    expect(result.current.isDismissed).toBe(false);
+  });
+
+  it("keeps an equivalent error dismissed across runtime snapshots", () => {
+    const { result, rerender } = renderHook(useEnvironmentErrorDismissal, {
+      initialProps: HOST_ERROR,
+    });
+    act(() => result.current.dismiss());
+
+    rerender({
+      ...HOST_ERROR,
+      items: HOST_ERROR.items.map(({ label, detail }) => ({ detail, label })),
+    });
+    expect(result.current.isDismissed).toBe(true);
+  });
+
+  it.each<[string, Partial<EnvError>]>([
+    ["package", { items: [{ label: "numpy 2.0", detail: "blocked by policy" }] }],
+    ["item detail", { items: [{ label: "pillow 8.4.0", detail: "a different policy" }] }],
+    ["item list", { items: [] }],
+    ["kind", { kind: "solve_failed" }],
+    ["host", { host_id: "another-host" }],
+  ])("shows the same message again when the %s changes", (_name, changed) => {
+    const { result, rerender } = renderHook(useEnvironmentErrorDismissal, {
+      initialProps: HOST_ERROR,
+    });
+    act(() => result.current.dismiss());
+    expect(result.current.isDismissed).toBe(true);
+
+    rerender({ ...HOST_ERROR, ...changed });
+    expect(result.current.isDismissed).toBe(false);
+    rerender(HOST_ERROR);
+    expect(result.current.isDismissed).toBe(false);
+  });
+});
 
 describe("structured environment errors", () => {
   it("shows env.error message and items in the launch banner", () => {

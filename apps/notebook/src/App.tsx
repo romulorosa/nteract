@@ -75,6 +75,7 @@ import {
   PoolErrorBanner,
   shouldShowEnvironmentErrorNotice,
   shouldShowKernelLaunchErrorBanner,
+  useEnvironmentErrorDismissal,
   TrustDialog,
   UntrustedBanner,
   type CommentAuthor,
@@ -473,7 +474,6 @@ function AppContent() {
   // whenever the kernel transitions out of Error (so the next failure
   // shows the banner fresh) or a different details string arrives.
   const [dismissedLaunchError, setDismissedLaunchError] = useState<string | null>(null);
-  const [dismissedEnvErrorMessage, setDismissedEnvErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -530,6 +530,7 @@ function AppContent() {
   // derivers below and the path read further down. Single subscription
   // point; the derivers are pure and don't add re-renders.
   const runtimeState = useRuntimeState();
+  const envErrorDismissal = useEnvironmentErrorDismissal(runtimeState.env.error);
 
   // Notebook runtime type — reactive read from WASM Automerge doc.
   // Re-renders automatically when metadata changes (bootstrap, sync, writes).
@@ -2185,10 +2186,10 @@ function AppContent() {
           )}
         {shouldShowEnvironmentErrorNotice({ lifecycle, envError: runtimeState.env.error }) &&
           runtimeState.env.error &&
-          dismissedEnvErrorMessage !== runtimeState.env.error.message && (
+          !envErrorDismissal.isDismissed && (
             <EnvironmentErrorNotice
               envError={runtimeState.env.error}
-              onDismiss={() => setDismissedEnvErrorMessage(runtimeState.env.error?.message ?? null)}
+              onDismiss={envErrorDismissal.dismiss}
             />
           )}
         {globalFind.isOpen && (
